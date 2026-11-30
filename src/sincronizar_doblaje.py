@@ -39,8 +39,11 @@ Con --forzados-vo, lo que va con el audio original y lleva voz se transcribe con
 _forzados.srt (forzados_vo.py, en esta misma carpeta; opcional: faster-whisper y sentencepiece).
 Requiere ffmpeg/ffprobe en el PATH y numpy + scipy.
 """
-import argparse, atexit, base64, difflib, glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import argparse, atexit, base64, difflib, functools, gc, glob, hashlib, importlib.util, inspect, json, os, re, shutil, \
+    subprocess, sys, tempfile, threading, time
 from collections import Counter, deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import numpy as np
@@ -51,7 +54,7 @@ from scipy import fft as sp_fft
 import limpiar_vhs
 import forzados_vo
 
-VERSION = '1.4.23'
+VERSION = '1.4.24'
 
 
 def _version_programa():
@@ -145,7 +148,8 @@ if sys.stdout is not None:          # con pythonw (la GUI) no hay consola
 def pistas_audio(path):
     """Pistas de audio del archivo; '_n' es su número entre las pistas de audio (1, 2...)."""
     r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
-                        "stream=index,codec_type,codec_name,start_time,channels,channel_layout,bit_rate,sample_rate"
+                        "stream=index,codec_type,codec_name,profile,start_time,channels,channel_layout,bit_rate,"
+                        "sample_rate,sample_fmt,bits_per_sample,bits_per_raw_sample:stream_side_data"
                         ":stream_tags=language,title", "-of", "json", path],
                        capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, **SIN_VENTANA)
     st = [s for s in json.loads(r.stdout)["streams"] if s["codec_type"] == "audio"]
@@ -245,9 +249,16 @@ def elegir_original(en_path, es_path, objetivo, p=print):
 HUECOS = "aresample=async=1:min_hard_comp=0.01"
 
 
-def cargar(path, st, sr, ch):
-    cmd = ["ffmpeg", "-v", "error", "-i", path, "-map", f"0:{st['index']}", "-af", HUECOS,
-           "-ac", str(ch), "-ar", str(sr), "-f", "f32le", "-"]
+def cargar(path, st, sr, ch, voz16=None):
+    """La pista st de path a sr con ch canales. voz16: archivo donde dejar de paso, de la misma lectura, la pista en mono
+    a 16 kHz (f32), para el detector de voz (comprobar_voces); lo de sr sale igual, bit a bit."""
+    if voz16 is None:
+        cmd = ["ffmpeg", "-v", "error", "-i", path, "-map", f"0:{st['index']}", "-af", HUECOS,
+               "-ac", str(ch), "-ar", str(sr), "-f", "f32le", "-"]
+    else:
+        cmd = ["ffmpeg", "-v", "error", "-i", path, "-filter_complex", f"[0:{st['index']}]{HUECOS},asplit=2[a][b]",
+               "-map", "[a]", "-ac", str(ch), "-ar", str(sr), "-f", "f32le", "-",
+               "-map", "[b]", "-ac", "1", "-ar", "16000", "-f", "f32le", "-y", voz16]
     raw = subprocess.run(cmd, capture_output=True, check=True, **SIN_VENTANA).stdout
     return np.frombuffer(raw, np.float32).reshape(-1, ch)
 
@@ -311,6 +322,55 @@ def carpeta_temporal(bytes_):
     carpeta = tempfile.mkdtemp(prefix="sincronizar_")
     atexit.register(shutil.rmtree, carpeta, True)
     return carpeta
+
+
+# Las miniaturas de la imagen (cortes_video) se leen sin cargarlas (np.memmap), y en Windows un archivo abierto no se
+# borra: su carpeta temporal se quedaba en cada análisis con la imagen, sin avisar (369 carpetas y 11 GB en el equipo
+# del usuario, 30-11-2026: unos 850 MB por película). Lo que no se puede borrar en el momento se vuelve a intentar al
+# acabar el análisis, cuando ya nada lo tiene abierto; y lo que dejaran las versiones de antes o un proceso cortado, al
+# empezar (lo de más de TEMPORAL_VIEJO_H horas: lo de un análisis en marcha, no)
+TEMPORALES_VIEJOS = ("miniaturas_", "voz16_")
+TEMPORAL_VIEJO_H = 6.0
+_TEMPORALES = []                # las que no se han podido borrar todavía
+
+
+def borrar_temporal(carpeta):
+    """Borra una carpeta temporal; si algo la tiene abierta, la apunta para borrar_pendientes."""
+    shutil.rmtree(carpeta, ignore_errors=True)
+    if os.path.exists(carpeta):
+        _TEMPORALES.append(carpeta)
+
+
+def borrar_pendientes():
+    """Vuelve a intentar borrar las carpetas de borrar_temporal que se quedaron (lo que las tenía abiertas ya no está)."""
+    if not _TEMPORALES:
+        return
+    gc.collect()
+    for carpeta in list(_TEMPORALES):
+        shutil.rmtree(carpeta, ignore_errors=True)
+        if not os.path.exists(carpeta):
+            _TEMPORALES.remove(carpeta)
+
+
+def limpiar_temporales_viejos():
+    """Borra las carpetas temporales del programa (TEMPORALES_VIEJOS) de más de TEMPORAL_VIEJO_H horas. Devuelve
+    (cuántas, MB)."""
+    n, mb, limite = 0, 0.0, time.time() - TEMPORAL_VIEJO_H * 3600
+    for prefijo in TEMPORALES_VIEJOS:
+        for vieja in glob.glob(os.path.join(tempfile.gettempdir(), prefijo + "*")):
+            try:
+                if not os.path.isdir(vieja) or os.path.getmtime(vieja) > limite:
+                    continue
+                tam = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(vieja) for f in fs)
+            except OSError:
+                continue
+            shutil.rmtree(vieja, ignore_errors=True)
+            if not os.path.exists(vieja):
+                n, mb = n + 1, mb + tam / 2 ** 20
+    return n, mb
+
+
+atexit.register(borrar_pendientes)
 
 
 def niveles_db(x, fs):
@@ -506,10 +566,14 @@ def mka_apunta_retardo_ac3():
     return _MKA_APUNTA_AC3
 
 
-def codificar(out, fs, layout, codec, bitrate, path, canales="igual"):
+def codificar(out, fs, layout, codec, bitrate, path, canales="igual", original=None):
     """out (muestras float32) a `path` en el formato `codec` (clave de FORMATOS) y `bitrate` b/s.
     canales: "2.0" pasa a estéreo lo que no lo sea (matriz_estereo); si la mezcla saturaría, se baja todo lo justo
-    (como la limpieza). Devuelve el cambio de canales para el informe («5.1 → 2.0», con los dB si se ha bajado) o ""."""
+    (como la limpieza). Devuelve el cambio de canales para el informe («5.1 → 2.0», con los dB si se ha bajado) o "".
+    original: el plan de preparar_original (formato «Original»): se codifica con los parámetros de la pista."""
+    if original is not None:
+        _codificar_con_plan(out, fs, layout, codec, bitrate, path, original)
+        return ""
     M, g, cambio = None, 1.0, ""
     if canales == "2.0" and out.shape[1] != 2:
         nombres = nombres_canales(layout, out.shape[1])
@@ -562,6 +626,307 @@ def codificar(out, fs, layout, codec, bitrate, path, canales="igual"):
     if p.wait() != 0:
         raise RuntimeError("ffmpeg falló al codificar")
     return cambio
+
+
+# ---------------------------------------------------------------- formato «Original» (--formato original)
+# Conserva los parámetros técnicos de cada pista del doblaje (códec, frecuencia, canales, distribución, perfil, bits y
+# bitrate). Lo que el codificador de ffmpeg no puede reproducir se rechaza: nunca se sustituye por otro perfil. Recodificar
+# un formato con pérdida no es una copia de la señal; se conservan los parámetros, no los datos comprimidos.
+
+ENCODERS_ORIGINALES = {"aac": "aac", "ac3": "ac3", "eac3": "eac3", "opus": "libopus", "mp3": "libmp3lame",
+                       "mp2": "mp2", "flac": "flac", "alac": "alac", "dts": "dca", "truehd": "truehd", "mlp": "mlp"}
+SIN_PERDIDA = {"flac", "alac", "truehd", "mlp"}
+
+
+def bits_audio(st):
+    return int(st.get("bits_per_raw_sample") or 0) or int(st.get("bits_per_sample") or 0)
+
+
+def bitrate_paquetes(path, st):
+    """Bytes comprimidos / muestras reales: las duraciones de Matroska pueden estar redondeadas a ms.
+    Descartar los extremos evita contar el priming/padding como audio útil. No usa etiquetas BPS antiguas."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", str(st["index"]), "-read_intervals", "%+60",
+                        "-show_frames", "-show_entries", "frame=pkt_size,nb_samples", "-of", "json", path],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, **SIN_VENTANA)
+    frames = json.loads(r.stdout).get("frames", [])
+    frames = frames[1:-1] if len(frames) > 2 else frames
+    validos = [(int(x["pkt_size"]), int(x["nb_samples"])) for x in frames
+               if x.get("pkt_size") and int(x.get("nb_samples") or 0) > 0]
+    if not validos:
+        return None
+    return round(sum(n for n, t in validos) * 8 * int(st["sample_rate"]) / sum(t for n, t in validos))
+
+
+def validar_original(ruta, plan, comprobar_bitrate=True):
+    """Releer lo codificado: nunca aceptar un cambio automático de perfil, canales, frecuencia o bits."""
+    real, st = probe_audio(ruta), plan["stream"]
+    for campo in ("codec_name", "sample_rate", "channels"):
+        if str(real.get(campo)) != str(st.get(campo)):
+            raise RuntimeError(f"Formato Original: {campo} cambió de {st.get(campo)} a {real.get(campo)}")
+    layout_real = real.get("channel_layout") or {1: "mono", 2: "stereo"}.get(int(real["channels"]))
+    if layout_real != plan["layout"]:
+        raise RuntimeError(f"Formato Original: la distribución {plan['layout']} no se conserva "
+                           f"(sale {real.get('channel_layout') or 'desconocida'})")
+    perfil = st.get("profile")
+    if perfil and perfil.lower() != "unknown" and real.get("profile") != perfil:
+        raise RuntimeError(f"Formato Original: no se conserva el perfil {perfil} (sale {real.get('profile')})")
+    if plan["bits"] and bits_audio(real) != plan["bits"]:
+        raise RuntimeError(f"Formato Original: no se conservan los {plan['bits']} bits de la fuente")
+    if comprobar_bitrate and plan["bitrate"] and st["codec_name"] in ("ac3", "eac3", "mp2", "dts"):
+        br = bitrate_paquetes(ruta, real)
+        if br is None or abs(br - plan["bitrate"]) > max(1000, plan["bitrate"] * 0.005):
+            raise RuntimeError(f"Formato Original: bitrate de salida {br}, esperado {plan['bitrate']} b/s")
+    return real
+
+
+def preparar_original(path, st, ruta, p=print):
+    """Parámetros de ESTA pista del doblaje y prueba del codificador/contenedor antes de montar el audio."""
+    codec = st["codec_name"]
+    encoder = ENCODERS_ORIGINALES.get(codec) or (codec if codec.startswith("pcm_") else None)
+    if not encoder:
+        raise RuntimeError(f"Formato Original: no se admite recodificar {codec}; elige otro formato explícitamente")
+    perfil = st.get("profile", "")
+    especiales = json.dumps(st.get("side_data_list", []), ensure_ascii=False).lower() + perfil.lower()
+    if any(x in especiales for x in ("atmos", "joc", "dts-hd", "dts:x", "dts express")):
+        raise RuntimeError(f"Formato Original: FFmpeg no puede reconstruir {perfil or 'los metadatos de objetos'} "
+                           "tras editar el audio; no se sustituirá por un perfil inferior")
+    fs, ch = int(st["sample_rate"]), int(st["channels"])
+    layout = st.get("channel_layout") or {1: "mono", 2: "stereo"}.get(ch)
+    if not layout:
+        raise RuntimeError("Formato Original: se desconoce la distribución de canales; no se puede garantizar")
+    pcm = codec.startswith("pcm_")
+    bits = bits_audio(st) if codec in SIN_PERDIDA or pcm else 0
+    if codec in SIN_PERDIDA and not bits:
+        raise RuntimeError("Formato Original: no se ha podido determinar la profundidad de bits de la fuente")
+    bitrate = None if codec in SIN_PERDIDA or pcm else bitrate_paquetes(path, st)
+    if bitrate is None and codec not in SIN_PERDIDA and not pcm:
+        bitrate = int(st.get("bit_rate") or 0) or None
+        if bitrate is None:
+            raise RuntimeError("Formato Original: no se ha podido medir el bitrate de esta pista")
+    if bitrate and codec in ("ac3", "eac3", "mp2", "mp3", "dts"):
+        nominal = round(bitrate / 1000) * 1000
+        if abs(bitrate - nominal) <= 100:
+            bitrate = nominal
+    opciones = []
+    if codec == "aac":
+        perfiles = {"LC": "aac_low", "Main": "aac_main", "LTP": "aac_ltp"}
+        if perfil not in perfiles:
+            raise RuntimeError(f"Formato Original: el codificador AAC disponible no puede garantizar el perfil {perfil}")
+        opciones += ["-profile:a", perfiles[perfil]]
+        if perfil == "LTP":
+            opciones += ["-strict", "-2"]
+    if codec in ("dts", "truehd", "mlp"):
+        opciones += ["-strict", "-2"]
+    if codec in SIN_PERDIDA:
+        sf = ("s16" if bits <= 16 else "s32") + ("p" if codec in ("truehd", "mlp", "alac") else "")
+        opciones += ["-sample_fmt", sf, "-bits_per_raw_sample", str(bits)]
+    for clave in ("language", "title"):
+        if (st.get("tags") or {}).get(clave):
+            opciones += ["-metadata:s:a:0", f"{clave}={st['tags'][clave]}"]
+    plan = dict(stream=st, encoder=encoder, bitrate=bitrate, layout=layout, bits=bits, opciones=opciones)
+    with tempfile.TemporaryDirectory(prefix="original_prueba_") as tmp:
+        prueba = os.path.join(tmp, "prueba" + os.path.splitext(ruta)[1])
+        try:
+            senal = np.random.default_rng(0).uniform(-0.1, 0.1, (fs // 2, ch)).astype(np.float32)
+            codificar(senal, fs, layout, codec, bitrate, prueba, original=plan)
+            validar_original(prueba, plan, comprobar_bitrate=False)
+            if codec == "dts":
+                # el codificador DTS de ffmpeg adelanta su propio relleno: se mide y se compensa
+                def retardo(r):
+                    dec = cargar(r, probe_audio(r), fs, ch)
+                    inicio, largo, radio = fs // 8, fs // 8, min(2048, fs // 16)
+                    cc = ncc_curve(senal[inicio:inicio + largo, 0], dec[inicio - radio:inicio + largo + radio, 0])
+                    if cc is None or float(np.max(cc)) < 0.2:
+                        raise RuntimeError("no se ha podido verificar el retardo del codificador DTS")
+                    return int(np.argmax(cc)) - radio
+                demora = retardo(prueba)
+                if demora > 2:
+                    plan["quitar"] = demora
+                    compensado = os.path.join(tmp, "compensado" + os.path.splitext(ruta)[1])
+                    codificar(senal, fs, layout, codec, bitrate, compensado, original=plan)
+                    demora = retardo(compensado)
+                if abs(demora) > 2:
+                    raise RuntimeError("el codificador DTS no permite conservar la sincronización")
+        except RuntimeError as e:
+            raise RuntimeError(f"Formato Original: no se pueden conservar los parámetros de la pista {st['_n']}: "
+                               f"{e}") from e
+    p(f"Formato Original, pista {st['_n']}: {texto_formato(codec, bitrate)}, {fs} Hz, {layout}"
+      + (f", {bits} bits" if bits else "") + (f", perfil {perfil}" if perfil else ""))
+    if codec in SIN_PERDIDA:
+        p("  Compresión sin pérdida: el bitrate resultante depende del contenido editado.")
+    elif codec in ("aac", "opus", "mp3"):
+        p("  Bitrate medio de origen como objetivo; el bitrate efectivo puede variar con el contenido.")
+    if plan.get("quitar"):
+        p(f"  Retardo del codificador medido y compensado: {plan['quitar']} muestras.")
+    return plan
+
+
+def codificar_original(out, plan, ruta, p=print):
+    """Una única codificación final, desde las muestras montadas; se publica solo después de verificarla."""
+    st = plan["stream"]
+    if os.path.exists(ruta):
+        raise RuntimeError(f"Ya existe el audio de salida: {ruta}")
+    with tempfile.TemporaryDirectory(prefix="original_salida_", dir=os.path.dirname(os.path.abspath(ruta))) as tmp:
+        temporal = os.path.join(tmp, "audio" + os.path.splitext(ruta)[1])
+        codificar(out, int(st["sample_rate"]), plan["layout"], st["codec_name"], plan["bitrate"], temporal,
+                  original=plan)
+        real = validar_original(temporal, plan)
+        os.rename(temporal, ruta)
+    p(f"Parámetros originales verificados: {st['codec_name']}, {real['sample_rate']} Hz, {real['channels']} canales, "
+      f"{plan['layout']}" + (f", {plan['bits']} bits" if plan["bits"] else ""))
+    return plan["bitrate"]
+
+
+def _codificar_con_plan(out, fs, layout, codec, bitrate, path, original):
+    """out (muestras float32) a `path` con el plan de preparar_original."""
+    quitar = min(256, len(out)) if codec in ("ac3", "eac3") and not (
+        path.lower().endswith(".mka") and mka_apunta_retardo_ac3()) else 0
+    quitar = min(len(out), quitar + original.get("quitar", 0))
+    cmd = ["ffmpeg", "-v", "error", "-n", "-f", "f32le", "-ar", str(fs), "-ch_layout", layout, "-i", "-",
+           "-c:a", original["encoder"], "-ar", str(fs), "-ac", str(out.shape[1]), "-ch_layout", layout]
+    cmd += original["opciones"]
+    if bitrate:
+        cmd += ["-b:a", str(bitrate)]
+    cmd.append(path)
+    with tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=err, **SIN_VENTANA)
+        try:
+            step = fs * 10
+            for i in range(quitar, len(out), step):
+                p.stdin.write(np.ascontiguousarray(out[i:i + step], np.float32).tobytes())
+            p.stdin.write(bytes(quitar * out.shape[1] * 4))
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                p.stdin.close()
+            except BrokenPipeError:
+                pass
+            codigo = p.wait()
+        if codigo != 0:
+            err.seek(0)
+            detalle = err.read().decode("utf-8", errors="replace").strip()
+            raise RuntimeError("ffmpeg falló al codificar: " + " ".join(detalle.splitlines()[-4:]))
+
+
+# ---------------------------------------------------------------- referencia fija (--mantener-original)
+# En vez de adaptar la RAW al doblaje, el vídeo original y sus pistas se quedan como están (sus fps) y el doblaje y sus
+# subtítulos se llevan a su reloj. La medida y el montaje no cambian: las muestras ya montadas cambian de reloj justo
+# antes de su única codificación final (sin una recodificación intermedia con pérdida); el mapa y los subtítulos
+# reciben la misma transformación. Al corregir PAL, velocidad y tono cambian juntos.
+# Para reunir doblajes de varios archivos: se procesa el primero sobre la RAW con esta opción; el MKV resultante es
+# el «original» del segundo.
+
+MANTENER_ORIGINAL = False     # --mantener-original
+_REFERENCIA = ContextVar("referencia_fija", default=None)
+MARCA_REFERENCIA = "Referencia fija: "
+
+
+def _ruta_normal(ruta):
+    return os.path.normcase(os.path.abspath(ruta))
+
+
+def referencia_fijar_velocidad(vel):
+    """La llama sincronizar con la velocidad medida: es la que se deshace en el doblaje."""
+    contexto = _REFERENCIA.get()
+    if contexto is not None:
+        contexto["factor"] = Fraction(vel)
+        if contexto["factor"] != 1 and contexto["subs_existentes"]:
+            raise RuntimeError("Referencia fija: hay subtítulos auxiliares de una ejecución anterior. Retíralos de "
+                               "la carpeta de salida o elige otra carpeta antes de rehacer el audio.")
+
+
+def referencia_requiere_cambio():
+    contexto = _REFERENCIA.get()
+    return contexto is not None and contexto["factor"] != 1
+
+
+def _referencia_para(ruta):
+    """El contexto si el audio de `ruta` hay que llevarlo al reloj del original; si no, None."""
+    contexto = _REFERENCIA.get()
+    return contexto if referencia_requiere_cambio() and _ruta_normal(ruta) in contexto["audios"] else None
+
+
+def mapa_al_original(mapa, factor):
+    factor = float(factor)
+    nuevo = dict(mapa, pre=mapa["pre"] * factor, k=(1 + mapa["k"]) * factor - 1, L=[x * factor for x in mapa["L"]],
+                 vel=[1, 1], referencia_fija=True, velocidad_doblaje=list(mapa.get("vel") or [1, 1]))
+    if mapa.get("curva"):
+        nuevo["curva"] = [[t, d * factor + (factor - 1) * t] for t, d in mapa["curva"]]
+    return nuevo
+
+
+@contextmanager
+def muestras_al_original(out, fs, factor):
+    """Cambio de reloj por bloques a disco, sin cargar otra película completa en memoria."""
+    factor = Fraction(factor)
+    ch = out.shape[1]
+    with tempfile.TemporaryDirectory(prefix="referencia_fija_") as tmp:
+        ruta = os.path.join(tmp, "muestras.f32")
+        with open(ruta, "wb") as destino:
+            proceso = subprocess.Popen(["ffmpeg", "-v", "error", "-f", "f32le", "-ar", str(fs), "-ac", str(ch),
+                                        "-i", "-", "-af", filtro_velocidad(fs, 1 / factor, fs), "-f", "f32le",
+                                        "-c:a", "pcm_f32le", "-"],
+                                       stdin=subprocess.PIPE, stdout=destino, stderr=subprocess.PIPE, **SIN_VENTANA)
+            try:
+                for inicio in range(0, len(out), 1 << 17):
+                    proceso.stdin.write(np.asarray(out[inicio:inicio + (1 << 17)], dtype=np.float32).tobytes())
+                proceso.stdin.close()
+                proceso.stdin = None
+                _, error = proceso.communicate(timeout=180)
+                if proceso.returncode:
+                    raise RuntimeError("No se ha podido adaptar el doblaje: "
+                                       + error.decode("utf-8", "replace")[-1200:])
+            except BaseException:
+                if proceso.poll() is None:
+                    proceso.kill()
+                proceso.communicate()
+                raise
+        n, resto = divmod(os.path.getsize(ruta), 4 * ch)
+        if resto or abs(n - round(len(out) * float(factor))) > 4:
+            raise RuntimeError("La adaptación no tiene el número de muestras esperado.")
+        datos = np.memmap(ruta, dtype=np.float32, mode="r", shape=(n, ch))
+        try:
+            yield datos
+        finally:
+            datos._mmap.close()
+
+
+def escalar_subtitulo(ruta, factor):
+    if not os.path.isfile(ruta):
+        return
+    if os.path.islink(ruta):
+        raise RuntimeError("Referencia fija: no se modifica un subtítulo que sea un enlace.")
+    escala = dict(pre=0, k=float(factor) - 1, L=[0], inicios=[0], fines=[float("inf")], vel=[1, 1])
+    convertir = _ass_mapeado if ruta.lower().endswith((".ass", ".ssa")) else _srt_mapeado
+    with open(ruta, "rb") as f:
+        datos, _ = convertir(f.read(), escala)
+    with open(ruta, "wb") as f:
+        f.write(datos)
+
+
+def _al_reloj_original(funcion):
+    """codificar / codificar_original: con la referencia fija, las muestras pasan antes al reloj del original."""
+    firma = inspect.signature(funcion)
+
+    @functools.wraps(funcion)
+    def envoltorio(*args, **kwargs):
+        v = firma.bind(*args, **kwargs).arguments
+        ruta = v.get("path") or v.get("ruta")
+        contexto = _referencia_para(ruta)
+        if contexto is None:
+            return funcion(*args, **kwargs)
+        fs = v["fs"] if "fs" in v else int(v["plan"]["stream"]["sample_rate"])
+        with muestras_al_original(v["out"], fs, contexto["factor"]) as muestras:
+            v["out"] = muestras
+            resultado = funcion(**v)
+        contexto["convertidos"].add(_ruta_normal(ruta))
+        return resultado
+    return envoltorio
+
+
+codificar = _al_reloj_original(codificar)
+codificar_original = _al_reloj_original(codificar_original)
 
 
 # ---------------------------------------------------------------- medida
@@ -2599,18 +2964,78 @@ def fotogramas_esperados(path, idx):
 SIN_COLOR = "setparams=color_trc=unknown:color_primaries=unknown:colorspace=unknown,"
 
 
-def cortes_video(path, idx, t0, deco="cpu", p=print, desde=None, hasta=None, miniaturas=None):
+def cortes_y_quemados(path, idx, miniaturas, lectura=None, p=print):
+    """La decodificación de cortes_video (el detector de cambios de plano y las miniaturas) y la de escanear_quemados
+    (la franja de los forzados quemados), con la CPU, en un solo ffmpeg: la imagen repartida en dos, cada mitad con
+    sus mismos filtros. Devuelve los fotogramas del detector (como RE_FOTOGRAMA en cortes_video) y deja los forzados
+    en _QUEMADOS. lectura: la LecturaPrevia (prioridad baja, cancelable), o None."""
+    vf = franja_quemados(path, idx)[4]
+    with tempfile.TemporaryDirectory(prefix="cortes_ocr_") as carpeta:
+        grafo = (f"[0:{idx}]split=2[v1][v2];[v1]{SIN_COLOR}scale=64:48:flags=area,format=gray,split=2[a][b];"
+                 f"[a]scdet=threshold=100,metadata=mode=print:file=detector.txt[c];[v2]{vf}[f]")
+        cmd = ["ffmpeg", "-hide_banner", "-nostats", "-v", "info", "-copyts", "-i", path, "-filter_complex", grafo,
+               "-map", "[c]", "-fps_mode", "passthrough", "-f", "null", "-",
+               "-map", "[b]", "-fps_mode", "passthrough", "-f", "rawvideo", "-y", os.path.abspath(miniaturas),
+               "-map", "[f]", "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]
+        extra = dict(SIN_VENTANA)
+        if lectura is not None:
+            if os.name == "nt":
+                extra["creationflags"] = extra.get("creationflags", 0) | PRIORIDAD_BAJA
+            else:
+                extra["preexec_fn"] = lambda: os.nice(10)
+            if lectura.cancelada.is_set():
+                raise LecturaCancelada()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=carpeta, **extra)
+        if lectura is not None:
+            lectura.procesos.add(proc)
+        try:
+            if lectura is not None and lectura.cancelada.is_set():
+                proc.kill()
+            tramos, W, H = escanear_quemados(path, idx, "cpu", p, proc=proc)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if lectura is not None:
+                lectura.procesos.discard(proc)
+        if lectura is not None and lectura.cancelada.is_set():
+            raise LecturaCancelada()
+        if proc.returncode != 0:
+            raise RuntimeError(f"ffmpeg terminó con el código {proc.returncode}")
+        with open(os.path.join(carpeta, "detector.txt"), encoding="utf-8", errors="replace") as f:
+            texto = f.read()
+    _QUEMADOS[(os.path.abspath(path), idx)] = (tramos, W, H)
+    return np.array(RE_FOTOGRAMA.findall(texto), float)
+
+
+def cortes_video(path, idx, t0, deco="cpu", p=print, desde=None, hasta=None, miniaturas=None, lectura=None):
     """Cambios de plano: señal a VR Hz, tiempos e intensidades, en el tiempo de la pista de audio
     (t0 = inicio de esa pista en el contenedor). ffmpeg da la diferencia media entre fotogramas.
     deco: con qué se decodifica (clave de DECODIFICADORES); si la GPU falla, se usa la CPU.
     desde/hasta (s del contenedor): solo ese trozo del vídeo (los tiempos siguen siendo los del archivo).
     miniaturas: archivo donde guardar también, de paso, cada fotograma en gris de 64x48 (lo que ve el detector) y, en
-    miniaturas + ".t.npy", sus tiempos (los de la pista de audio): para comparar el contenido (contenido_deriva)."""
+    miniaturas + ".t.npy", sus tiempos (los de la pista de audio): para comparar el contenido (contenido_deriva).
+    lectura: la LecturaPrevia que lo lee en segundo plano (ffmpeg con prioridad baja y cancelable), o None."""
     fin = SIN_COLOR + "scale=64:48:flags=area,format=gray,scdet=threshold=100,metadata=mode=print:file=-"
     trozo = desde is not None
     esperados = fotogramas_esperados(path, idx) if deco not in (None, "cpu") and not trozo else None
     rango = ["-ss", f"{max(0.0, desde):.3f}", "-t", f"{hasta - max(0.0, desde):.3f}"] if trozo else []
-    for nombre, entrada, inicio in intentos_decodificar(deco, 256, 192):
+    fr = None
+    if (miniaturas and not trozo and deco in (None, "cpu") and os.path.abspath(path) in _PEDIR_QUEMADOS
+            and (os.path.abspath(path), idx) not in _QUEMADOS):
+        t_ini = time.time()
+        try:
+            fr = cortes_y_quemados(path, idx, miniaturas, lectura, p)
+        except LecturaCancelada:
+            raise
+        except Exception as e:
+            fr = None
+            p(f"  {os.path.basename(path)}: no se han podido buscar los forzados quemados a la vez ({str(e)[:150]}); "
+              "se buscarán aparte")
+        if fr is not None and len(fr) < 100:
+            fr = None
+        nombre = "CPU"
+    for nombre, entrada, inicio in (intentos_decodificar(deco, 256, 192) if fr is None else ()):
         t_ini = time.time()
         if miniaturas:          # la misma decodificación, partida en dos: el detector y las miniaturas
             grafo = (f"[0:{idx}]{inicio}{SIN_COLOR}scale=64:48:flags=area,format=gray,split=2[a][b];"
@@ -2620,8 +3045,8 @@ def cortes_video(path, idx, t0, deco="cpu", p=print, desde=None, hasta=None, min
         else:
             salidas = ["-map", f"0:{idx}", "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-vf", inicio + fin,
                        "-f", "null", "-"]
-        r = subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-nostats"] + entrada + rango + ["-copyts", "-i", path]
-                           + salidas, capture_output=True, text=True, encoding="utf-8", errors="replace", **SIN_VENTANA)
+        r = ffmpeg_de_lectura(["ffmpeg", "-hide_banner", "-v", "error", "-nostats"] + entrada + rango
+                              + ["-copyts", "-i", path] + salidas, lectura)
         fr = np.array(RE_FOTOGRAMA.findall(r.stdout), float)
         if nombre == "CPU" or (r.returncode == 0 and len(fr) >= 100 and
                                (not esperados or len(fr) >= 0.97 * esperados)):
@@ -2889,7 +3314,8 @@ REVISAR = ("la imagen va ahí a", "otro desfase", "en otro orden", "colocado sol
            "caracteres raros", "etiquetas de idioma", "parece la versión original", "no va igual de desfasado",
            "otro montaje", "no deja comprobar", "música desplazada", "desfase residual", "no encajan con el original",
            "el empalme del relleno", "va donde lo pone la imagen", "no está en el original (un avance",
-           "va con la imagen y la voz", "se oye dos veces")
+           "va con la imagen y la voz", "se oye dos veces", "frase junto a un salto", "puede ir descolocado",
+           "¿falta castellano?", "¿algo que el original no tiene?")
 
 
 def para_revisar(aviso):
@@ -2921,16 +3347,136 @@ def texto_tiempo(total):
             + (f"; el resto: {duracion(resto)}" if resto >= 1 else "") + ")")
 
 
-def cortes_de_ambos(es_path, en_path, st_es, st_en, deco="cpu", p=print, miniaturas=(None, None)):
+def cortes_de_ambos(es_path, en_path, st_es, st_en, deco="cpu", p=print, miniaturas=(None, None), lectura=None):
     """cortes_video() del doblaje y del original, los dos a la vez (dos ffmpeg en paralelo). miniaturas: dónde
-    guardar las de cada uno (cortes_video), o None. Dice cuánto ha tardado: con un original 1080p es lo más lento."""
+    guardar las de cada uno (cortes_video), o None. Dice cuánto ha tardado: con un original 1080p es lo más lento.
+    Si ya se están leyendo en segundo plano (LecturaPrevia, mientras se mide el audio), recoge esa lectura.
+    lectura: la LecturaPrevia que llama aquí para leerlos ella, o None."""
+    previa = _LECTURA_PREVIA[0]
+    if lectura is None and previa is not None and previa.clave == clave_lectura(es_path, en_path, st_es, st_en, deco):
+        return previa.recoger(miniaturas, p)
     t0 = time.time()
     r = en_paralelo(lambda x: cortes_video(x[0], pista_video(x[0]), float(x[1].get("start_time") or 0), deco, p,
-                                           miniaturas=x[2]),
+                                           miniaturas=x[2], lectura=lectura),
                     [(es_path, st_es, miniaturas[0]), (en_path, st_en, miniaturas[1])])
-    CRONO["imagen"] = CRONO.get("imagen", 0.0) + time.time() - t0
-    p(f"Cambios de plano leídos en {duracion(time.time() - t0)}")
+    if lectura is None:
+        CRONO["imagen"] = CRONO.get("imagen", 0.0) + time.time() - t0
+        p(f"Cambios de plano leídos en {duracion(time.time() - t0)}")
     return r
+
+
+# Leer los cambios de plano mientras se mide el audio (pedido del usuario, 27-11-2026: en el servidor, sin AVX2, el
+# Hulk 1x02 tardaba 5 min 25 s en el audio y después 17 min 37 s en los cambios de plano, uno detrás de otro, con el
+# audio en casi un solo núcleo). La lectura no depende del audio: en cuanto se sabe qué pista es el castellano, empieza
+# en segundo plano, con ffmpeg en prioridad baja (solo usa lo que el audio deja libre: no lo frena), y lo que la pide
+# después (cortes_de_ambos) la recoge. Los mismos ffmpeg con las mismas opciones: sale idéntico. Si al final la imagen
+# no hace falta (con una guía que encaja en todo el episodio: GUIA_SIN_IMAGEN), se para ahí mismo
+PRIORIDAD_BAJA = 0x00004000             # BELOW_NORMAL_PRIORITY_CLASS (Windows); en los demás, nice 10
+_LECTURA_PREVIA = [None]                # la LecturaPrevia en marcha (una por ejecución de sincronizar)
+
+
+class LecturaCancelada(Exception):
+    """La lectura en segundo plano se ha parado porque ya no hace falta."""
+
+
+def clave_lectura(es_path, en_path, st_es, st_en, deco):
+    return (os.path.abspath(es_path), os.path.abspath(en_path), st_es.get("index"), st_en.get("index"),
+            float(st_es.get("start_time") or 0), float(st_en.get("start_time") or 0), deco)
+
+
+def ffmpeg_de_lectura(cmd, lectura=None):
+    """subprocess.run(cmd) con la salida en texto; con lectura (LecturaPrevia), con prioridad baja y cancelable."""
+    if lectura is None:
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **SIN_VENTANA)
+    if lectura.cancelada.is_set():
+        raise LecturaCancelada()
+    extra = dict(SIN_VENTANA)
+    if os.name == "nt":
+        extra["creationflags"] = extra.get("creationflags", 0) | PRIORIDAD_BAJA
+    else:
+        extra["preexec_fn"] = lambda: os.nice(10)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                            errors="replace", **extra)
+    lectura.procesos.add(proc)
+    try:
+        if lectura.cancelada.is_set():          # (si se ha parado justo mientras arrancaba)
+            proc.kill()
+        out, err = proc.communicate()
+    finally:
+        lectura.procesos.discard(proc)
+    if lectura.cancelada.is_set():
+        raise LecturaCancelada()
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+class LecturaPrevia:
+    """Los cambios de plano y las miniaturas de los dos vídeos (cortes_de_ambos), leídos en segundo plano mientras se
+    mide el audio. recoger() espera a que acaben y los da como cortes_de_ambos; cancelar() la para y lo borra."""
+
+    def __init__(self, es_path, en_path, st_es, st_en, deco):
+        self.clave = clave_lectura(es_path, en_path, st_es, st_en, deco)
+        self.tmp = tempfile.mkdtemp(prefix="miniaturas_previa_")
+        self.mini = (os.path.join(self.tmp, "doblaje.gris"), os.path.join(self.tmp, "original.gris"))
+        self.mensajes, self.procesos, self.cancelada = [], set(), threading.Event()
+        self.r = self.error = None
+        self.duracion = 0.0
+
+        def leer():
+            t = time.time()
+            try:
+                self.r = cortes_de_ambos(es_path, en_path, st_es, st_en, deco, self.mensajes.append, self.mini, self)
+            except BaseException as e:      # (se dice al recogerla, como si se hubiera leído entonces)
+                self.error = e
+            self.duracion = time.time() - t
+        self.hilo = threading.Thread(target=leer, daemon=True)
+        self.hilo.start()
+
+    def recoger(self, miniaturas, p):
+        t = time.time()
+        self.hilo.join()
+        espera = time.time() - t
+        _LECTURA_PREVIA[0] = None
+        try:
+            for m in self.mensajes:
+                p(m)
+            if self.error is not None:
+                raise self.error
+            for de, a in zip(self.mini, miniaturas):
+                if a:
+                    shutil.move(de, a)
+                    shutil.move(de + ".t.npy", a + ".t.npy")
+            CRONO["imagen"] = CRONO.get("imagen", 0.0) + espera
+            p(f"Cambios de plano leídos en {duracion(self.duracion)}, mientras se medía el audio (ha hecho falta esperar "
+              f"{duracion(espera)})")
+            return self.r
+        finally:
+            borrar_temporal(self.tmp)
+
+    def cancelar(self):
+        self.cancelada.set()
+        for proc in list(self.procesos):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.hilo.join(60)
+        borrar_temporal(self.tmp)
+
+
+def empezar_lectura_previa(es_path, en_path, st_es, st_en, deco, p=print):
+    """Empieza a leer en segundo plano los cambios de plano de los dos vídeos (LecturaPrevia)."""
+    terminar_lectura_previa()
+    _LECTURA_PREVIA[0] = LecturaPrevia(es_path, en_path, st_es, st_en, deco)
+    p("Leyendo los cambios de plano de los dos vídeos en segundo plano, mientras se mide el audio...")
+
+
+def terminar_lectura_previa(p=None):
+    """Para la lectura en segundo plano si nadie la ha recogido (la imagen no hacía falta, o algo ha fallado)."""
+    previa, _LECTURA_PREVIA[0] = _LECTURA_PREVIA[0], None
+    if previa is not None:
+        previa.cancelar()
+        if p:
+            p("  (la lectura de los cambios de plano en segundo plano se para: la imagen no hace falta)")
 
 
 # Doblajes de VHS o de emisiones comprimidas en tiempo: la velocidad no es fija (Ninja Sasuke 2, frente a la versión
@@ -3496,7 +4042,7 @@ def medir_video(es_path, en_path, st_es, st_en, p, deco="cpu", vel=None, estirar
         return _medir_video(es_path, en_path, st_es, st_en, p, deco, vel, estirar,
                             (os.path.join(tmp, "doblaje.gris"), os.path.join(tmp, "original.gris")))
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        borrar_temporal(tmp)
 
 
 def _medir_video(es_path, en_path, st_es, st_en, p, deco, vel, estirar, miniaturas):
@@ -5021,6 +5567,148 @@ def voz_silero_en(x, fs, a, b):
     z = a_16k(x[i0:i1], fs)
     return [(i0 / fs + v["start"] / 16000, i0 / fs + v["end"] / 16000)
             for v in get_speech_timestamps(z, VadOptions(min_silence_duration_ms=100, speech_pad_ms=0))]
+
+
+# Voz contra voz (1.4.24; el fallo del Hulk 1x02 que nada veía, 27-11-2026: dos frases 8 s antes y, donde se dicen, el
+# silencio del fundido; la verificación solo cuenta las ventanas que encajan y trechos_descolocados no ve trozos de
+# menos de ~8 s). Los actores de doblaje siguen los labios: donde el original habla, el castellano habla, y al revés.
+# Con el detector de voz de Whisper (Silero, que no toma un golpe o la música por voz), en todo el resultado: un trozo
+# donde el original habla y el castellano calla, con cerca otro parecido donde el castellano habla y el original calla,
+# es una frase descolocada; y uno largo de un solo lado, castellano que falta o que sobra. Solo se avisa
+VOZ_HOLGURA = 0.4           # s alrededor de cada voz (una frase doblada no empieza ni acaba justo donde la original)
+VOZ_UNIR = 0.3              # s: dos trozos así de cerca son uno
+VOZ_DESCOLOCADA = 1.5       # s de cada lado de una frase descolocada, como poco...
+VOZ_PAREJA = 20.0           # ...a menos de esto el uno del otro...
+VOZ_PROPORCION = 2.0        # ...y que no mida uno más del doble que el otro...
+VOZ_ENTORNO = 120.0         # ...y si a ±120 s de ellos (sin ellos) el castellano sigue a la voz del original: lo que no
+VOZ_SIGUE = 0.6             # casan en su sitio, como mucho el 60 % de lo que casan por casualidad (el castellano
+VOZ_AZAR = (5, 7, 10, 14, 20)   # desplazado ±5-20 s). Con otro diálogo, que no sigue los labios, salían parejas por
+                            # casualidad (la prueba estereo_otro_dialogo: cuatro, con el 72-92 %); una frase llevada 4-12
+                            # s donde el original calla, en los casos reales de las pruebas, da el 4-50 % (Iron Man,
+                            # donde el detector apenas oye la voz del original, el 65 %: ahí no se avisa)
+VOZ_SOLA = 5.0              # s de un solo lado, sin pareja, para avisar...
+VOZ_CALLA = -40.0           # ...si el otro calla de verdad ahí (dB, su nivel mediano): con música o ruido sonando, que
+                            # el detector no oiga voz no dice nada (la prueba «otra mezcla», con la fase al azar)
+
+
+def voz_contra_voz(voz_cast, voz_ori, duracion, excluir=(), nivel_cast=None, nivel_ori=None):
+    """voz_cast, voz_ori: [(desde, hasta)] (s del resultado) donde hablan el castellano (ya montado, sin rellenos) y
+    el original; excluir: [(desde, hasta)] que van con el original (rellenos); nivel_cast, nivel_ori: su nivel en dB
+    cada 10 ms (o None). Devuelve los avisos [(desde, hasta, texto)]."""
+    calla = lambda nivel, a, b: nivel is None or (len(nivel[int(a * 100):int(b * 100)]) and
+                                                  float(np.median(nivel[int(a * 100):int(b * 100)])) < VOZ_CALLA)
+    n = int(np.ceil(duracion * 100)) + 1
+    def mascara(tramos, margen=0.0):
+        m = np.zeros(n, bool)
+        for a, b in tramos:
+            m[max(0, int((a - margen) * 100)):max(0, int(np.ceil((b + margen) * 100)))] = True
+        return m
+    mc, mo = mascara(voz_cast), mascara(voz_ori)
+    mcd, mod = mascara(voz_cast, VOZ_HOLGURA), mascara(voz_ori, VOZ_HOLGURA)
+    fuera = mascara(excluir, VOZ_HOLGURA)
+    solo_o = mo & ~mcd & ~fuera
+    solo_c = mc & ~mod & ~fuera
+
+    def trozos(m):
+        out = []
+        for i in np.flatnonzero(np.diff(np.concatenate([[0], m.astype(np.int8), [0]])) != 0).reshape(-1, 2):
+            a, b = i[0] / 100, i[1] / 100
+            if out and a - out[-1][1] <= VOZ_UNIR:
+                out[-1][1] = b
+            else:
+                out.append([a, b])
+        return [(a, b) for a, b in out]
+    to, tc = trozos(solo_o), trozos(solo_c)
+
+    P = max(VOZ_AZAR) * 100 + 1
+    mcP, mcdP, validoP = np.pad(mc, P), np.pad(mcd, P), np.pad(~fuera, P)
+
+    def sigue(a0, a1, c0, c1):
+        """¿Alrededor de la pareja (VOZ_ENTORNO s, sin ella ni los rellenos) el castellano sigue a la voz del original?
+        Lo que no casan en su sitio (la voz de cada uno sin la del otro cerca), frente a lo que no casan con el
+        castellano desplazado unos segundos (VOZ_AZAR: la casualidad)."""
+        i0, i1 = max(0, int((min(a0, c0) - VOZ_ENTORNO) * 100)), min(n, int((max(a1, c1) + VOZ_ENTORNO) * 100))
+        v = validoP[i0:i1 + 2 * P].copy()           # (v[k] es el instante i0 - P + k)
+        for x0, x1 in ((a0, a1), (c0, c1)):
+            v[max(0, int(x0 * 100) + P - i0):max(0, int(np.ceil(x1 * 100)) + P - i0)] = False
+
+        def no_casan(s):
+            j0, j1 = i0 + P + s, i1 + P + s
+            vale = v[P:P + i1 - i0] & v[P + s:P + s + i1 - i0]
+            o, c = mo[i0:i1] & vale, mcP[j0:j1] & vale
+            if np.count_nonzero(o) < 500 or np.count_nonzero(c) < 500:     # (menos de 5 s de voz: no se sabe)
+                return None
+            return 1 - (np.count_nonzero(o & mcdP[j0:j1]) / np.count_nonzero(o)
+                        + np.count_nonzero(c & mod[i0:i1]) / np.count_nonzero(c)) / 2
+        aqui = no_casan(0)
+        azar = [x for x in (no_casan(s * 100) for d in VOZ_AZAR for s in (-d, d)) if x is not None]
+        return aqui is not None and len(azar) >= 3 and aqui <= VOZ_SIGUE * float(np.median(azar))
+    avisos, usados_o, usados_c = [], set(), set()
+    for i, (a0, a1) in enumerate(to):
+        if a1 - a0 < VOZ_DESCOLOCADA:
+            continue
+        cand = [(abs(c0 - a0), j) for j, (c0, c1) in enumerate(tc) if j not in usados_c and c1 - c0 >= VOZ_DESCOLOCADA
+                and abs(c0 - a0) <= VOZ_PAREJA
+                and max(c1 - c0, a1 - a0) <= VOZ_PROPORCION * min(c1 - c0, a1 - a0) and sigue(a0, a1, c0, c1)]
+        if cand:
+            j = min(cand)[1]
+            c0, c1 = tc[j]
+            usados_o.add(i)
+            usados_c.add(j)
+            avisos.append((min(a0, c0), max(a1, c1),
+                           f"{mmss(c0)}-{mmss(c1)}: el castellano habla donde el original calla, y en {mmss(a0)}-"
+                           f"{mmss(a1)} el original habla y el castellano calla (puede ir descolocado {a0 - c0:+.1f} s)"))
+    for i, (a0, a1) in enumerate(to):
+        if i not in usados_o and a1 - a0 >= VOZ_SOLA and calla(nivel_cast, a0, a1):
+            avisos.append((a0, a1, f"{mmss(a0)}-{mmss(a1)}: el original habla y el castellano calla (¿falta castellano?)"))
+    for j, (c0, c1) in enumerate(tc):
+        if j not in usados_c and c1 - c0 >= VOZ_SOLA and calla(nivel_ori, c0, c1):
+            avisos.append((c0, c1, f"{mmss(c0)}-{mmss(c1)}: el castellano habla donde el original calla (¿algo que el "
+                                   "original no tiene?)"))
+    return sorted(avisos)
+
+
+def voces_silero(leer, n, fs, trozo=300.0, solape=2.0):
+    """(lo que Silero da por voz [(desde, hasta)] en s, el nivel en dB cada 10 ms) de una señal de n muestras a fs,
+    leída a trozos con leer(i0, i1) (una película entera a 16 kHz no se tiene en la RAM); None sin faster-whisper. A
+    16 kHz: con la señal de análisis (8 kHz) no oía ni una voz (la cabecera de Xena con su música)."""
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+    except Exception:
+        return None
+    out, niveles, paso, sol = [], [], int(trozo * fs), int(solape * fs)
+    for i0 in range(0, n, paso):
+        a, b = max(0, i0 - sol), min(n, i0 + paso + sol)
+        z = a_16k(leer(a, b), fs)
+        for v in get_speech_timestamps(z, VadOptions(min_silence_duration_ms=100, speech_pad_ms=0)):
+            # (lo del solape lo da el trozo de al lado)
+            s, e = max(a / fs + v["start"] / 16000, i0 / fs), min(a / fs + v["end"] / 16000, min(n, i0 + paso) / fs)
+            if e > s:
+                out.append((s, e))
+        propio = z[int(round((i0 - a) * 16000 / fs)):int(round((min(n, i0 + paso) - a) * 16000 / fs))]
+        m = len(propio) // 160
+        niveles.append(20 * np.log10(np.sqrt((propio[:m * 160].reshape(m, 160).astype(np.float64) ** 2).mean(1))
+                                     + 1e-7))
+    return out, (np.concatenate(niveles) if niveles else np.zeros(0))
+
+
+def comprobar_voces(out, fs, pre, voz16, vel, duracion, excluir=()):
+    """voz_contra_voz del resultado (out: el montaje a fs, desde la muestra pre; los rellenos, en excluir, no cuentan)
+    frente al original (voz16: su pista en mono a 16 kHz leída de paso con cargar, a su velocidad; en el resultado va a
+    1/vel). None sin faster-whisper o sin esa pista."""
+    if out is None or not voz16 or not os.path.exists(voz16) or os.path.getsize(voz16) < 64000:
+        return None
+    vc = voces_silero(lambda a, b: out[pre + a:pre + b], len(out) - pre, fs)
+    o = np.memmap(voz16, np.float32, "r")
+    vo = voces_silero(lambda a, b: o[a:b], len(o), 16000) if vc is not None else None
+    del o
+    if vc is None or vo is None:
+        return None
+    # (el nivel del original, cada 10 ms de su tiempo, al del resultado: a 1/vel)
+    t_res = np.arange(int(duracion * 100)) / 100 * float(vel)
+    nivel_o = vo[1][np.minimum((t_res * 100).astype(int), len(vo[1]) - 1)] if len(vo[1]) else None
+    return voz_contra_voz(vc[0], [(a / float(vel), b / float(vel)) for a, b in vo[0]], duracion, excluir,
+                          vc[1], nivel_o)
 
 
 def pausa_frase(es, fs, t, hacia, tope, zona=PAUSA_ZONA):
@@ -8995,8 +9683,9 @@ def subs_para_muxear(es_path, out_path, idioma, pistas=None):
 def sin_copia_subs(rutas, mkv):
     """Los subtítulos ajustados ya van dentro del vídeo muxeado: no se deja copia aparte (lo pidió el usuario,
     18-10-2026). Solo si el vídeo existe. Los forzados del OCR no pasan por aquí: se quedan, porque son los que se
-    corrigen a mano antes de volver a muxear. Devuelve la línea para el informe (o ninguna)."""
-    if not mkv or not os.path.exists(mkv):
+    corrigen a mano antes de volver a muxear. Devuelve la línea para el informe (o ninguna).
+    Con --solo-video no se borra aquí: lo hace finalizar_solo_video después de verificar el MKV."""
+    if SOLO_VIDEO or not mkv or not os.path.exists(mkv):
         return []
     borrados = []
     for ruta in rutas:
@@ -9792,10 +10481,19 @@ def _iou(a, b):
     return np.count_nonzero(a & b) / u if u else 0.0
 
 
-def escanear_quemados(path, idx, deco="cpu", p=print):
-    """Tramos de la franja inferior con texto quemado. Devuelve ([dict(t0, t1, img, off)], ancho, alto):
-    tiempos del contenedor; img, la letra en negro sobre blanco y ampliada; off, su esquina en el fotograma.
-    deco: con qué se decodifica (clave de DECODIFICADORES); si la GPU falla, se usa la CPU."""
+# Una sola lectura del vídeo del doblaje para los cambios de plano y los forzados quemados (pedido del usuario,
+# 27-11-2026): con «Leer los forzados de la imagen», escanear_quemados volvía a decodificar el doblaje entero después de
+# cortes_video, y decodificar es casi todo lo que tarda (el doblaje HEVC 1080p del Hulk 1x02, unos 9 min en su PC). Con
+# la CPU (con la GPU los dos reducían la imagen de otra forma), cortes_video lo hace en un solo ffmpeg con la imagen
+# repartida (los mismos filtros de cada uno: sale lo mismo) y lo de los forzados se queda en _QUEMADOS para cuando se
+# piden; si algo falla así, cada uno por su lado, como antes
+_PEDIR_QUEMADOS = set()             # doblajes (ruta absoluta) cuyos forzados quemados se van a pedir
+_QUEMADOS = {}                      # (ruta absoluta, pista) -> lo de escanear_quemados ya leído con los cambios de plano
+
+
+def franja_quemados(path, idx):
+    """El tamaño al que se mira el vídeo para los forzados quemados (W, H), dónde empieza la franja de abajo (Y0) y
+    su alto (BH), y el filtro de ffmpeg que la saca (vf)."""
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", str(idx), "-show_entries",
                         "stream=width,height", "-of", "json", path],
                        capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, **SIN_VENTANA)
@@ -9804,10 +10502,23 @@ def escanear_quemados(path, idx, deco="cpu", p=print):
     W, H = int(s["width"] * f) // 4 * 4, int(s["height"] * f) // 4 * 4
     Y0 = int(H * FZ_FRANJA) // 4 * 4
     BH = H - Y0
+    vf = SIN_COLOR + (f"scale={W}:{H}:flags=area," if f < 1 else "") + f"crop={W}:{BH}:0:{Y0},format=yuv420p,showinfo"
+    return W, H, Y0, BH, vf
+
+
+def escanear_quemados(path, idx, deco="cpu", p=print, proc=None):
+    """Tramos de la franja inferior con texto quemado. Devuelve ([dict(t0, t1, img, off)], ancho, alto):
+    tiempos del contenedor; img, la letra en negro sobre blanco y ampliada; off, su esquina en el fotograma.
+    deco: con qué se decodifica (clave de DECODIFICADORES); si la GPU falla, se usa la CPU. proc: el ffmpeg que ya está
+    sacando la franja (vf de franja_quemados) por su salida, en vez de lanzar uno (cortes_y_quemados). Si ya se
+    buscaron con los cambios de plano (_QUEMADOS), lo de entonces."""
+    if proc is None and (os.path.abspath(path), idx) in _QUEMADOS:
+        p("  (ya buscados al leer los cambios de plano: el vídeo no se vuelve a leer)")
+        return _QUEMADOS.pop((os.path.abspath(path), idx))
+    W, H, Y0, BH, vf = franja_quemados(path, idx)
     esc = H / 400
     R = int(np.clip(round(5 * esc), 3, 8))          # grosor máximo del trazo, a cada lado
     c_min = int(150 * esc * esc)                    # píxeles de letra para que cuente como texto
-    vf = SIN_COLOR + (f"scale={W}:{H}:flags=area," if f < 1 else "") + f"crop={W}:{BH}:0:{Y0},format=yuv420p,showinfo"
 
     def rasgos(fr):
         """Píxeles de letra: claros, blancos sin color o amarillos, y con negro a los dos lados a menos de R (trazo
@@ -9891,11 +10602,14 @@ def escanear_quemados(path, idx, deco="cpu", p=print):
     NY, NC = W * BH, (W // 2) * (BH // 2)
     TAM = NY + 2 * NC
 
-    def pasada(entrada):
-        """Lee el vídeo una vez (entrada: opciones de decodificación). Devuelve (tramos brutos, tiempos, fotogramas)."""
-        proc = subprocess.Popen(["ffmpeg", "-hide_banner", "-nostats", "-v", "info"] + entrada + ["-copyts", "-i", path,
-                                 "-map", f"0:{idx}", "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-vf", vf,
-                                 "-f", "rawvideo", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, **SIN_VENTANA)
+    def pasada(entrada, proc=None):
+        """Lee el vídeo una vez (entrada: opciones de decodificación; o proc, el ffmpeg ya lanzado). Devuelve (tramos
+        brutos, tiempos, fotogramas)."""
+        if proc is None:
+            proc = subprocess.Popen(["ffmpeg", "-hide_banner", "-nostats", "-v", "info"] + entrada
+                                    + ["-copyts", "-i", path, "-map", f"0:{idx}", "-an", "-sn", "-dn", "-fps_mode",
+                                       "passthrough", "-vf", vf, "-f", "rawvideo", "-"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, **SIN_VENTANA)
         pts = []
 
         def leer_tiempos():
@@ -9965,14 +10679,14 @@ def escanear_quemados(path, idx, deco="cpu", p=print):
         return brutos, pts, i
 
     # con GPU solo se decodifica allí (la franja se recorta en la CPU: los píxeles son los mismos)
-    esperados = fotogramas_esperados(path, idx) if deco not in (None, "cpu") else None
-    for nombre, entrada, _ in intentos_decodificar(deco):
+    esperados = fotogramas_esperados(path, idx) if deco not in (None, "cpu") and proc is None else None
+    for nombre, entrada, _ in intentos_decodificar(deco if proc is None else "cpu"):
         t_ini = time.time()
-        brutos, pts, i = pasada(entrada)
+        brutos, pts, i = pasada(entrada, proc)
         if nombre == "CPU" or (i > 0 and (not esperados or i >= 0.97 * esperados)):
             break
         p(f"  No se ha podido decodificar con {nombre} ({i} fotogramas); se prueba de otra forma")
-    if deco not in (None, "cpu"):
+    if deco not in (None, "cpu") and proc is None:
         p(f"  Vídeo del doblaje decodificado con {nombre} en {time.time() - t_ini:.0f} s")
     if i == 0:
         raise RuntimeError(f"no se ha podido leer el vídeo de {os.path.basename(path)}")
@@ -10904,7 +11618,7 @@ def convertir_sin_cortes(sin_cortes, formato, st, p=print):
     """Sin cortes ni rellenos el doblaje puede ir tal cual: ¿se pasa al formato elegido? sin_cortes: "intacto",
     "convertir" o "preguntar" (en la GUI, una ventana; en una consola, aquí; sin nadie que conteste, intacto).
     Si ya va en ese formato no se pregunta: recodificarlo solo perdería calidad."""
-    if sin_cortes == "intacto" or st.get("codec_name") == formato:
+    if formato == "original" or sin_cortes == "intacto" or st.get("codec_name") == formato:
         return False
     if sin_cortes == "convertir":
         return True
@@ -10943,7 +11657,11 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     forzados_vo: el modelo de Whisper («small», «medium») con el que lo que va con el audio original se transcribe y se
     traduce en _forzados.srt (forzados_de_la_vo), o None.
     cortes_whisper: los recortes van donde acaban las frases según Whisper (recortes_en_pausas) y cada unión del
-    resultado se escucha con él (revisar_uniones)."""
+    resultado se escucha con él (revisar_uniones).
+    formato "original": cada pista se recodifica con sus propios parámetros (preparar_original); no admite canales
+    ni kbps."""
+    if formato == "original" and (canales != "igual" or kbps is not None):
+        raise ValueError("El formato Original conserva los canales y el bitrate de cada pista.")
     log = []
     def p(msg=""):
         print(msg, flush=True); log.append(msg)
@@ -10964,12 +11682,18 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     pre_s = max(0.0, float(st_en.get("start_time") or 0))
     pistas_es = pistas_audio(es_path)
     con_envolvente = False  # el doblaje tiene el tono corregido: se mide con envolvente_ar (detectar_velocidad)
+    # (con el detector de voz de Whisper, el original también en mono a 16 kHz, de la misma lectura: comprobar_voces)
+    voz16 = None
+    if importlib.util.find_spec("faster_whisper") is not None:
+        carpeta_voz = tempfile.mkdtemp(prefix="voz16_")
+        _TEMPORALES.append(carpeta_voz)         # (se borra al acabar: borrar_pendientes)
+        voz16 = os.path.join(carpeta_voz, "original.f32")
     if medir == "video":
-        en8 = cargar(en_path, st_en, AR, 2)
+        en8 = cargar(en_path, st_en, AR, 2, voz16)
         vel, audios8 = None, None
     else:
         # el original y las pistas del doblaje se leen a la vez
-        en8, audios_es = en_paralelo(lambda f: f(), [lambda: cargar(en_path, st_en, AR, 2),
+        en8, audios_es = en_paralelo(lambda f: f(), [lambda: cargar(en_path, st_en, AR, 2, voz16),
                                                       lambda: [cargar(es_path, s, AR, 2) for s in pistas_es]])
         # si el doblaje va a otra velocidad, todo se mide con el original llevado a la del doblaje
         vel, audios8, con_envolvente = detectar_velocidad(es_path, en_path, en8, pistas_es, p, audios_es)
@@ -11016,6 +11740,15 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
                      original=voz_referencia(en8, max(0.0, float(st_en.get("start_time") or 0)),
                                              float(vel) if vel and vel != 1 else 1.0))
 
+    # los cambios de plano, en segundo plano mientras se mide el audio, si van a hacer falta (LecturaPrevia: con
+    # prioridad baja). Con una guía no: si encaja en todo el episodio no se leen los vídeos (GUIA_SIN_IMAGEN, elegido por
+    # el usuario el 27-10-2026), y eso no se sabe hasta medirla
+    if medir != "audio" and pista_video(es_path) is not None and pista_video(en_path) is not None:
+        # (con forzados quemados y la CPU, en la misma lectura del vídeo del doblaje: cortes_y_quemados)
+        if forzados and decodificar in (None, "cpu") and not any(s["ext"] for s in pistas_sub_doblaje(es_path)):
+            _PEDIR_QUEMADOS.add(os.path.abspath(es_path))
+        if st_guia is None:
+            empezar_lectura_previa(es_path, en_path, st_es, st_en, decodificar, p)
     video = medir == "video"
     if not video:
         lat = lambda z: z[:, 0] - z[:, 1]
@@ -11231,7 +11964,8 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
                 md = mo = None              # (sueltan los archivos para poder borrarlos)
                 L = [sg[2] for sg in segs]
         finally:
-            shutil.rmtree(tmp_mini, ignore_errors=True)
+            borrar_temporal(tmp_mini)
+    terminar_lectura_previa(p)      # (si la imagen no ha hecho falta, la lectura en segundo plano se para aquí)
     # las frases junto a un salto que solo la voz de la guía pone en su sitio (frases_junto_a_saltos): sus dos cortes,
     # ahí mismo; lo que dejan y lo que en la junta no es de ningún sitio, con el original
     fijos_t = []
@@ -11323,6 +12057,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         nueva = velocidad_final(vel * Fraction(1 + k), en_len)
         f, vel = nueva / vel, nueva
     resto = (1 + k) / float(f) - 1
+    referencia_fijar_velocidad(vel)     # con --mantener-original, la velocidad que se deshace en el doblaje
     bordes = [0.0] + [c["c"] for c in cortes] + [dur_es]
     if curva is None:
         L = [Li / float(f) + resto * (bordes[i] + bordes[i + 1]) / 2 for i, Li in enumerate(L)]
@@ -11600,17 +12335,26 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     hueco = (rellenar_original and (inicio >= UMBRAL_ORIGINAL or en_len - inicio - dur_es >= UMBRAL_ORIGINAL)
              or bool(zonas))
     # el formato: el de la extensión si se ha pedido un .ac3/.eac3; si no, el elegido (FLAC de serie)
-    formato = {".ac3": "ac3", ".eac3": "eac3"}.get(ext, formato if formato in FORMATOS else "flac")
-    # estirado o limpio nunca va tal cual
-    tal_cual = len(L) == 1 and not hueco and ext == ".mka" and curva is None and not limpiar
+    if formato != "original":
+        formato = {".ac3": "ac3", ".eac3": "eac3"}.get(ext, formato if formato in FORMATOS else "flac")
+    # estirado o limpio nunca va tal cual; con la referencia fija y otra velocidad, tampoco
+    tal_cual = (len(L) == 1 and not hueco and ext == ".mka" and curva is None and not limpiar
+                and not referencia_requiere_cambio())
     # canales o kb/s pedidos que no son los suyos: se recodifica sin preguntar (intacto no puede cambiarlos)
-    pedido = motivo_recodificar(canales, kbps, formato, st_es, es_path) if tal_cual else None
+    pedido = motivo_recodificar(canales, kbps, formato, st_es, es_path) if tal_cual and formato != "original" else None
     convertir = tal_cual and (bool(pedido) or convertir_sin_cortes(sin_cortes, formato, st_es, p))
+    planes_originales = {}          # formato «Original»: el plan de cada pista (preparar_original)
     sin_voz, piezas = [], []        # (los trozos de los rellenos que van sin voz; dónde va cada trozo del doblaje)
     revisados = []                  # (los rellenos con sus uniones comprobadas y bien: autocomprobar_uniones)
     if tal_cual and not convertir:
         out, coloc, rellenos = None, [(L[0], L[0] + dur_es)], []     # va tal cual: no hay nada que montar
     else:
+        if formato == "original":
+            # antes de montar: si el codificador no puede conservar alguna pista, se sabe ya y no tras el montaje
+            for s in [st_es] + list(otras):
+                ruta = out_path if s["index"] == st_es["index"] else ruta_pista_extra(out_path, s)
+                if not os.path.exists(ruta):
+                    planes_originales[s["index"]] = preparar_original(es_path, s, ruta, p)
         if es is None:
             es = cargar_es()
         # con Whisper, el montaje se comprueba antes de guardarlo: donde empieza o acaba cada trozo del doblaje, lo que
@@ -11770,6 +12514,16 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         t_c = time.time()
         vc = verificar_contraste(x_sin_guia, original_contraste(), L, cortes, en_len, excl_rellenos, con_envolvente)
         CRONO["contraste"] = CRONO.get("contraste", 0.0) + time.time() - t_c
+    # voz contra voz en todo el resultado: donde el original habla y el castellano calla, y al revés (comprobar_voces)
+    if out is not None and curva is None:
+        t_c = time.time()
+        voces_mal = comprobar_voces(out, fs, pre, voz16, vel, en_len, excl_rellenos)
+        CRONO["contraste"] = CRONO.get("contraste", 0.0) + time.time() - t_c
+        if voces_mal is None:
+            p("Voz contra voz: sin faster-whisper (su detector de voz) no se comprueba")
+        for _, _, texto in voces_mal or ():
+            p(f"Voz contra voz: {texto}")
+            avisos.append(f"{texto}; conviene comprobarlo")
     x_sin_guia = None
     # una medida disparatada no se guarda (película en la que el seguimiento se perdió y encajó cortes al azar:
     # 42 tramos con desfases de horas y casi todo relleno en inglés)
@@ -11859,7 +12613,9 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     motivos =[x for x, c in (("hay cortes", len(L) > 1), ("se rellena con el original", bool(rellenos)),
                              ("convertido a petición; no había cortes", convertir and not pedido),
                              (f"{pedido}; no había cortes", bool(pedido)),
-                             ("se estira por la velocidad variable", curva is not None)) if c]
+                             ("se estira por la velocidad variable", curva is not None),
+                             ("se limpia el ruido VHS", limpiar),
+                             ("el castellano se adapta al original fijo", referencia_requiere_cambio())) if c]
     intacto = not motivos and ext == ".mka"
     if intacto:
         copiar_intacto(es_path, st_es, pre_s + L[0], out_path)
@@ -11867,10 +12623,16 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
           f"de desfase")
     else:
         layout = st_es.get("channel_layout") or {1: "mono", 2: "stereo", 6: "5.1"}.get(ch, f"{ch}c")
-        # los kb/s pedidos o, en el mismo formato y canales que el doblaje, los suyos (medidos si el MKV no los apunta)
-        bitrate = bitrate_salida(formato, st_es, es_path, canales, kbps)
-        cambio_canales = codificar(out, fs, layout, formato, bitrate, out_path, canales)
-        p(f"Audio doblado: en {texto_formato(formato, bitrate)}" + (f", {cambio_canales}" if cambio_canales else "")
+        if formato == "original":
+            bitrate = codificar_original(out, planes_originales[st_es["index"]], out_path, p)
+            cambio_canales = ""
+        else:
+            # los kb/s pedidos o, en el mismo formato y canales que el doblaje, los suyos (medidos si el MKV no los
+            # apunta)
+            bitrate = bitrate_salida(formato, st_es, es_path, canales, kbps)
+            cambio_canales = codificar(out, fs, layout, formato, bitrate, out_path, canales)
+        p(f"Audio doblado: en {texto_formato(st_es['codec_name'] if formato == 'original' else formato, bitrate)}"
+          + (f", {cambio_canales}" if cambio_canales else "")
           + " (" + (", ".join(motivos) if motivos else "el archivo de salida no es .mka") + ")")
     p(f"Guardado: {out_path}")
     if cortes_whisper:
@@ -11922,12 +12684,15 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
                     x_s = db_s = None
                 br, cambio_canales = sincronizar_otra_pista(es_path, s, st_es, en_path, st_en, k, L_s, cortes_s, en_len,
                                                     pre_s, rellenar_original, ruta, vel, intacto and len(L_s) == 1,
-                                                    formato, curva, puentes, canales, kbps)
+                                                    formato, curva, puentes, canales, kbps,
+                                                    plan_original=planes_originales.get(s["index"]), p=p)
+                formato_s = s["codec_name"] if formato == "original" else formato
                 p(f"Pista del doblaje {describir_pista(s)}: sincronizada con los mismos cortes -> {ruta}"
-                  + (" (intacta)" if br is False else f" ({texto_formato(formato, br)}"
+                  + (" (intacta)" if br is False else f" ({texto_formato(formato_s, br)}"
                      + (f", {cambio_canales}" if cambio_canales else "") + ")"))
             except Exception as e:
                 borrar_si_existe(ruta)
+                avisos.append(f"pista {s['_n']}: no se ha podido sincronizar ({e})")
                 p(f"Pista del doblaje {describir_pista(s)}: no se ha podido sincronizar ({e})")
 
     escribir_pendientes(subs_pendientes, p)
@@ -12023,32 +12788,42 @@ def ruta_pista_extra(out_path, s):
 
 def sincronizar_otra_pista(es_path, s, st_ref, en_path, st_en, k, L, cortes, en_len, pre_s, rellenar, ruta,
                            vel=Fraction(1), intacto=False, formato="flac", curva=None, puentes=(), canales="igual",
-                           kbps=None):
+                           kbps=None, plan_original=None, p=print):
     """Otra pista doblada del mismo archivo con los mismos cortes que la principal (van a la par dentro del
     archivo; si empieza en otro momento, se alinea con ella). Lo que le falte, del original, como a la principal.
     intacto: la principal va sin recodificar (no hay cortes): esta también, con su mismo desfase, salvo que se hayan
     pedido canales o kb/s que no son los suyos (motivo_recodificar). Si no, en `formato`, `canales` y `kbps`, como la
     principal. curva: estirada como la principal (velocidad variable).
+    formato "original": con sus propios parámetros (plan_original, o se prepara aquí).
     Devuelve (bitrate con que se ha codificado (None en FLAC; False si va intacta), cambio de canales)."""
+    contexto = _REFERENCIA.get()
+    if contexto is not None:            # --mantener-original: esta pista también va al reloj del original
+        contexto["audios"].add(_ruta_normal(ruta))
     d_s = float(s.get("start_time") or 0) - float(st_ref.get("start_time") or 0)
     codec = {".ac3": "ac3", ".eac3": "eac3"}.get(os.path.splitext(ruta)[1].lower(), formato)
-    if intacto and not motivo_recodificar(canales, kbps, codec, s, es_path):
+    if intacto and (formato == "original" or not motivo_recodificar(canales, kbps, codec, s, es_path)):
         copiar_intacto(es_path, s, pre_s + L[0] + d_s, ruta)
         return False, ""
     fs, ch = int(s["sample_rate"]), int(s["channels"])
     tmp = carpeta_temporal(en_len * fs * ch * 4)
-    x = cargar_pista(es_path, s, fs, ch, tmp, int(round(d_s * fs)))
-    original = (lambda tramos: cargar_tramos(en_path, st_en, fs, ch, tramos, vel)) if rellenar else None
-    out = montar(x, fs, k, L, cortes, en_len, int(round(pre_s * fs)), original, lienzo(tmp), curva=curva,
-                 puentes=puentes)[0]
-    x = None
-    layout = s.get("channel_layout") or {1: "mono", 2: "stereo", 6: "5.1"}.get(ch, f"{ch}c")
-    bitrate = bitrate_salida(codec, s, es_path, canales, kbps)
-    cambio = codificar(out, fs, layout, codec, bitrate, ruta, canales)
-    out = None
-    if tmp:
-        shutil.rmtree(tmp, ignore_errors=True)
-    return bitrate, cambio
+    x = out = None
+    try:
+        x = cargar_pista(es_path, s, fs, ch, tmp, int(round(d_s * fs)))
+        original = (lambda tramos: cargar_tramos(en_path, st_en, fs, ch, tramos, vel)) if rellenar else None
+        out = montar(x, fs, k, L, cortes, en_len, int(round(pre_s * fs)), original, lienzo(tmp), curva=curva,
+                     puentes=puentes)[0]
+        x = None
+        layout = s.get("channel_layout") or {1: "mono", 2: "stereo", 6: "5.1"}.get(ch, f"{ch}c")
+        if formato == "original":
+            plan = plan_original or preparar_original(es_path, s, ruta, p)
+            return codificar_original(out, plan, ruta, p), ""
+        bitrate = bitrate_salida(codec, s, es_path, canales, kbps)
+        cambio = codificar(out, fs, layout, codec, bitrate, ruta, canales)
+        return bitrate, cambio
+    finally:
+        x = out = None
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def audios_para_muxear(es_path, out_path):
@@ -12155,7 +12930,8 @@ def muxear(en_path, audio_path, mkv_path, idioma="es-ES", titulo="Castellano", p
     """Mete el audio sincronizado en el vídeo original como primera pista de audio y predeterminada,
     con idioma y título; el resto de pistas se copian tal cual y dejan de ser predeterminadas.
     titulo_video: título del archivo nuevo (None = el que tenga el original).
-    forzados: .srt que va como primer subtítulo, forzado y predeterminado, con el mismo idioma.
+    forzados: .srt que va como primer subtítulo, forzado y predeterminado, con el mismo idioma (y el único
+    predeterminado: los del doblaje dejan de serlo).
     subtitulos: los del doblaje ya ajustados (subs_para_muxear), detrás, con su idioma, título y marcas.
     Si alguno de los nuevos es predeterminado, los subtítulos del original dejan de serlo.
     audios: las otras pistas dobladas ya sincronizadas (audios_para_muxear), detrás de la principal y antes
@@ -12258,8 +13034,11 @@ def _muxear(en_path, audio_path, mkv_path, idioma, titulo, p, titulo_video, forz
                     "--default-track-flag", "0:yes", "--sub-charset", "0:UTF-8", forzados]
         for s in subtitulos:
             si = lambda x: "yes" if x else "no"
+            # (con forzados, ellos son el único predeterminado: el del doblaje que ya lo era también salía marcado, y
+            # el reproductor elegía ese; El increíble Hulk 1x02, 1.4.23)
             cmd += (["--language", f"0:{s['idioma']}"] + (["--track-name", f"0:{s['titulo']}"] if s["titulo"] else [])
-                    + ["--default-track-flag", f"0:{si(s['pred'])}", "--forced-display-flag", f"0:{si(s['forz'])}"]
+                    + ["--default-track-flag", f"0:{si(s['pred'] and not forzados)}",
+                       "--forced-display-flag", f"0:{si(s['forz'])}"]
                     + (["--sub-charset", f"0:{s['cod']}"] if s["ruta"].lower().endswith(".srt") else []) + [s["ruta"]])
         tipo = lambda *ts: [f"0:{t['id']}" for t in pistas if t["type"] in ts]
         audios_orig = ([f"{2 + len(audios) + k}:0" for k in range(len(acelerados))] if vel != 1
@@ -12298,7 +13077,7 @@ def _muxear(en_path, audio_path, mkv_path, idioma, titulo, p, titulo_video, forz
             cmd += ["-disposition:s:0", "default+forced",
                     "-metadata:s:s:0", f"language={etiqueta}", "-metadata:s:s:0", f"title={forz_titulo}"]
         for k, s in enumerate(subtitulos, 1 if forzados else 0):
-            marcas = "+".join(x for x, v in (("default", s["pred"]), ("forced", s["forz"])) if v) or "0"
+            marcas = "+".join(x for x, v in (("default", s["pred"] and not forzados), ("forced", s["forz"])) if v) or "0"
             cmd += [f"-disposition:s:{k}", marcas, f"-metadata:s:s:{k}", f"language={legado(s['idioma'])}"]
             cmd += [f"-metadata:s:s:{k}", f"title={s['titulo']}"] if s["titulo"] else []
         cmd += (["-metadata", f"title={titulo_video}"] if titulo_video else []) + [mkv_path]
@@ -12469,6 +13248,201 @@ def episodio(nombre):
     return (1, int(nums[-1])) if nums else None
 
 
+# ---------------------------------------------------------------- referencia fija: sincronizar y muxear
+
+def _subtitulos_de_la_salida(valores):
+    """Los subtítulos auxiliares que sincronizar deja junto a la salida: también van al reloj del original."""
+    salida, fuente = valores["out_path"], valores["es_path"]
+    rutas = []
+    if valores.get("sub_path"):
+        rutas.append(os.path.splitext(salida)[0] + os.path.splitext(valores["sub_path"])[1])
+    rutas += [ruta_sub_doblaje(salida, s) for s in pistas_sub_doblaje(fuente) if s["ext"]]
+    if valores.get("forzados") or valores.get("forzados_vo"):
+        rutas.append(ruta_forzados(salida))
+    return list(dict.fromkeys(rutas))
+
+
+def _con_referencia_fija(funcion):
+    """sincronizar con --mantener-original: el doblaje, sus pistas y sus subtítulos van al reloj del original y el
+    mapa del informe lo dice (velocidad 1: al muxear, el original no se toca)."""
+    firma = inspect.signature(funcion)
+
+    @functools.wraps(funcion)
+    def envoltorio(*args, mantener_original=None, **kwargs):
+        if not (MANTENER_ORIGINAL if mantener_original is None else mantener_original):
+            return funcion(*args, **kwargs)
+        valores = firma.bind(*args, **kwargs)
+        valores.apply_defaults()
+        valores = valores.arguments
+        salida = valores["out_path"]
+        rutas_subs = _subtitulos_de_la_salida(valores)
+        contexto = dict(factor=Fraction(1), audios={_ruta_normal(salida)}, convertidos=set(), subs_convertidos=set(),
+                        subs_existentes=[s for s in rutas_subs if os.path.exists(s)])
+        token = _REFERENCIA.set(contexto)
+        try:
+            resultado = funcion(*args, **kwargs)
+            mapa = leer_mapa(salida)
+            if not mapa:
+                raise RuntimeError("Referencia fija: falta el mapa del audio; no se puede confirmar su reloj.")
+            factor = contexto["factor"]
+            if factor != velocidad_del_mapa(mapa):
+                raise RuntimeError("Referencia fija: la medida y el mapa no utilizan la misma velocidad.")
+            if factor != 1 and _ruta_normal(salida) not in contexto["convertidos"]:
+                raise RuntimeError("Referencia fija: no se ha adaptado la pista principal; no se muxea.")
+            if factor != 1:
+                for ruta in rutas_subs:
+                    if ruta not in contexto["subs_convertidos"]:
+                        escalar_subtitulo(ruta, factor)
+            nuevo = mapa_al_original(mapa, factor)
+            marca = (MARCA_REFERENCIA + "vídeo y pistas originales intactos; factor de duración del doblaje "
+                     + str(factor) + ".")
+            informe = os.path.splitext(salida)[0] + "_informe.txt"
+            with open(informe, encoding="utf-8") as f:
+                lineas = [x for x in f.read().splitlines() if not x.startswith(("Mapa: ", MARCA_REFERENCIA))]
+            lineas += [marca, "Mapa: " + json.dumps(nuevo)]
+            with open(informe, "w", encoding="utf-8") as f:
+                f.write("\n".join(lineas) + "\n")
+            print(marca, flush=True)
+            print("Mapa: " + json.dumps(nuevo), flush=True)
+            return resultado
+        finally:
+            _REFERENCIA.reset(token)
+    return envoltorio
+
+
+def _forzados_al_original(funcion):
+    @functools.wraps(funcion)
+    def envoltorio(out_path, rellenos, sin_voz, modelo, previo, con_ocr, p=print):
+        if not referencia_requiere_cambio() or previo:
+            return funcion(out_path, rellenos, sin_voz, modelo, previo, con_ocr, p)
+        contexto = _REFERENCIA.get()
+        factor = float(contexto["factor"])
+        ruta = ruta_forzados(out_path)
+        # el OCR se hizo antes de recodificar; Whisper lee el audio final, ya en el reloj del original
+        escalar_subtitulo(ruta, factor)
+        contexto["subs_convertidos"].add(ruta)
+        return funcion(out_path, [(a * factor, b * factor) for a, b in rellenos],
+                       [(a * factor, b * factor) for a, b in sin_voz], modelo, previo, con_ocr, p)
+    return envoltorio
+
+
+def _uniones_al_original(funcion):
+    @functools.wraps(funcion)
+    def envoltorio(out_path, piezas, idioma, p=print, original=None, pre_s=0.0, rellenos=()):
+        if referencia_requiere_cambio():
+            factor = float(_REFERENCIA.get()["factor"])
+            piezas = [(a * factor, b * factor) for a, b in piezas]
+            rellenos = [(a * factor, b * factor) for a, b in rellenos]
+            pre_s *= factor
+        return funcion(out_path, piezas, idioma, p, original, pre_s, rellenos)
+    return envoltorio
+
+
+def _muxear_con_referencia_fija(funcion):
+    firma = inspect.signature(funcion)
+
+    @functools.wraps(funcion)
+    def envoltorio(*args, **kwargs):
+        if MANTENER_ORIGINAL:
+            v = firma.bind(*args, **kwargs)
+            v.apply_defaults()
+            v = v.arguments
+            if velocidad_del_mapa(leer_mapa(v["audio_path"])) != 1 or Fraction(v["vel"]) != 1:
+                raise RuntimeError("Referencia fija: este audio se calculó para adaptar el vídeo. Vuelve a "
+                                   "sincronizarlo (con «Sobrescribir resultados») para rehacerlo con el original fijo.")
+        return funcion(*args, **kwargs)
+    return envoltorio
+
+
+def _con_lectura_previa(funcion):
+    """sincronizar: lo que se lee en segundo plano (LecturaPrevia) no sigue después, ni si algo falla; y las carpetas
+    temporales que no se pudieron borrar durante el análisis se borran al acabar (borrar_pendientes)."""
+    @functools.wraps(funcion)
+    def envoltorio(*args, **kwargs):
+        try:
+            return funcion(*args, **kwargs)
+        finally:
+            terminar_lectura_previa()
+            _PEDIR_QUEMADOS.clear()
+            _QUEMADOS.clear()
+            borrar_pendientes()
+    return envoltorio
+
+
+sincronizar = _con_referencia_fija(_con_lectura_previa(sincronizar))
+forzados_de_la_vo = _forzados_al_original(forzados_de_la_vo)
+revisar_uniones = _uniones_al_original(revisar_uniones)
+muxear = _muxear_con_referencia_fija(muxear)
+
+
+# ---------------------------------------------------------------- --solo-video
+
+SOLO_VIDEO = False      # --solo-video: los auxiliares se borran en finalizar_solo_video, tras verificar el MKV
+
+
+def finalizar_solo_video(mkv, salida, referencia, audios=(), subtitulos=(), fuentes=(), p=print):
+    """Verificar el nuevo MKV y retirar exclusivamente sus auxiliares, nunca las entradas ni otros trabajos.
+    audios/subtitulos son las rutas exactas que se han añadido en este muxeado; sin glob ni borrados de carpetas.
+    Un error de verificación conserva todos los auxiliares. Un error de borrado se avisa sin invalidar el vídeo.
+    Devuelve los que se han conservado."""
+    def inventario(ruta):
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                            "stream=codec_type,codec_name:stream_disposition=attached_pic", "-of", "json", ruta],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", **SIN_VENTANA)
+        if r.returncode != 0:
+            raise RuntimeError("no se puede verificar " + ruta + ": " + r.stderr.strip()[-300:])
+        try:
+            return json.loads(r.stdout)["streams"]
+        except (ValueError, KeyError) as e:
+            raise RuntimeError("FFprobe no ha devuelto las pistas de " + ruta) from e
+
+    def contar(pistas, tipo):
+        return sum(s.get("codec_type") == tipo for s in pistas)
+
+    audios, subtitulos = list(audios), list(subtitulos)
+    final, original = inventario(mkv), inventario(referencia)
+    if not any(s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic") for s in final):
+        raise RuntimeError("el MKV final no tiene vídeo; se conservan los archivos auxiliares")
+    for tipo, nuevas in (("audio", audios), ("subtitle", subtitulos)):
+        esperadas = contar(original, tipo) + len(nuevas)
+        if contar(final, tipo) != esperadas:
+            raise RuntimeError(f"el MKV final tiene {contar(final, tipo)} pistas de {tipo}, se esperaban {esperadas}; "
+                               "se conservan los archivos auxiliares")
+    normalizar = lambda ruta: os.path.normcase(os.path.realpath(os.path.abspath(ruta)))
+    protegidas = {normalizar(r) for r in [mkv, referencia, *fuentes] if r}
+    base = os.path.splitext(os.path.abspath(salida))[0]
+    carpeta = normalizar(os.path.dirname(base))
+    nombre = os.path.basename(base)
+    auxiliares = list(dict.fromkeys([salida, *audios, *subtitulos, base + "_informe.txt"]))
+    pendientes, eliminados = [], 0
+    for ruta in auxiliares:
+        if not os.path.lexists(ruta):
+            continue
+        real = normalizar(ruta)
+        archivo = os.path.basename(os.path.abspath(ruta))
+        sufijo = archivo[len(nombre):]
+        # solo lo que este trabajo crea con el nombre de su salida, en su misma carpeta
+        permitido = (os.path.abspath(ruta) == os.path.abspath(salida) or sufijo in ("_informe.txt", "_forzados.srt")
+                     or re.fullmatch(r"_sub\d+\.(srt|ass)", sufijo)
+                     or re.fullmatch(r"_pista\d+(?:_\[[\w-]+\])?\.mka", sufijo)
+                     or sufijo in (".srt", ".ass", ".ssa"))
+        permitido = permitido and archivo.startswith(nombre)
+        if (not permitido or normalizar(os.path.dirname(os.path.abspath(ruta))) != carpeta or real in protegidas
+                or os.path.islink(ruta) or not os.path.isfile(ruta)):
+            pendientes.append(ruta)
+            p(f"Aviso: archivo conservado por protección de entradas o de ruta: {ruta}")
+            continue
+        try:
+            os.remove(ruta)
+            eliminados += 1
+        except OSError as e:
+            pendientes.append(ruta)
+            p(f"Aviso: no se ha podido borrar el auxiliar {ruta}: {e}")
+    p(f"Limpieza: {eliminados} archivo(s) auxiliar(es) eliminado(s).")
+    p(f"Vídeo final verificado: {mkv}")
+    return pendientes
+
+
 def main():
     ap = argparse.ArgumentParser(description="Sincroniza un doblaje con la pista original usando música y efectos.")
     ap.add_argument("doblaje", nargs="?")
@@ -12483,9 +13457,11 @@ def main():
                     help="los .srt con el mismo nombre que cada MKV se ajustan también")
     ap.add_argument("--idioma", default=None,
                     help="etiqueta del nombre del audio sincronizado (…_[es-ES]_SYNC.mka); por defecto, --mux-idioma")
-    ap.add_argument("--formato", choices=("flac", "aac", "ac3", "opus"), default="flac",
+    ap.add_argument("--formato", choices=("flac", "aac", "ac3", "opus", "original"), default="flac",
                     help="formato del audio doblado cuando hay que recodificarlo (cortes o rellenos); por defecto flac. "
-                         "Los kb/s, automáticos (los del doblaje si ya iba en ese formato) salvo que se pidan con --kbps")
+                         "Los kb/s, automáticos (los del doblaje si ya iba en ese formato) salvo que se pidan con --kbps. "
+                         "original: cada pista con sus propios parámetros (códec, frecuencia, canales, perfil, bits y "
+                         "bitrate); lo que no se pueda conservar da error")
     ap.add_argument("--canales", choices=CANALES_SALIDA, default="igual",
                     help="canales del audio doblado: los suyos (igual, por defecto) o 2.0 (un mono va igual a los dos "
                          "lados; un 5.1 se mezcla a estéreo); con 2.0 se recodifica aunque no haya cortes")
@@ -12547,11 +13523,23 @@ def main():
                     help="con qué se decodifica el vídeo al medir con los cambios de plano o leer forzados: "
                          + ", ".join(f"{k} = {v[0]}" for k, v in DECODIFICADORES.items())
                          + ". Si la GPU falla, se usa la CPU (por defecto: cpu)")
+    ap.add_argument("--solo-video", action="store_true",
+                    help="con --muxear: verificar el MKV final y después borrar los auxiliares de este trabajo (el audio "
+                         "sincronizado, sus pistas, subtítulos e informe); nunca las entradas. Si la verificación falla, "
+                         "se conservan; si el MKV ya existe, no se toca")
+    ap.add_argument("--mantener-original", action="store_true",
+                    help="conservar el vídeo y las pistas del original (sus fps) y llevar el doblaje y sus subtítulos "
+                         "a su reloj, en vez de adaptar el original al doblaje")
     args = ap.parse_args()
     viejo = numpy_viejo()               # (antes de nada: con él, la tanda se perdería al final)
     if viejo:
         print(f"ERROR: {viejo}")
         sys.exit(1)
+    global MANTENER_ORIGINAL, SOLO_VIDEO
+    MANTENER_ORIGINAL, SOLO_VIDEO = args.mantener_original, args.solo_video
+    n_viejas, mb_viejas = limpiar_temporales_viejos()   # (lo que dejaron versiones anteriores o un proceso cortado)
+    if n_viejas:
+        print(f"Temporales de análisis anteriores borrados: {n_viejas} carpeta(s), {mb_viejas:.0f} MB")
     # análisis en marcha: el actualizador no cambia el programa mientras tanto (si no está o falla, da igual)
     try:
         import actualizador
@@ -12593,6 +13581,11 @@ def main():
                 print(lineas[0])
             with open(os.path.splitext(salida)[0] + "_informe.txt", "a", encoding="utf-8") as f:
                 f.write("".join(x + "\n" for x in lineas))
+            if args.solo_video and any(x.startswith("Muxeado:") for x in lineas):
+                try:
+                    finalizar_solo_video(mkv, salida, args.solo_subs, subtitulos=[salida], fuentes=[args.subs])
+                except Exception as e:
+                    print(f"Aviso: no se limpian los auxiliares: {e}")
         return
 
     trabajos = []
@@ -12634,9 +13627,9 @@ def main():
             forz = ruta_forzados(salida) if (args.forzados or args.forzados_vo) and \
                 os.path.exists(ruta_forzados(salida)) else None
             subs = subs_para_muxear(es_path, salida, args.mux_idioma)
+            audios = [] if args.solo_pista_principal else audios_para_muxear(es_path, salida)
             linea = muxear(en_path, salida, mkv, args.mux_idioma, args.mux_titulo, titulo_video=titulo_video,
-                           forzados=forz, forz_titulo=args.forz_titulo, subtitulos=subs,
-                           audios=[] if args.solo_pista_principal else audios_para_muxear(es_path, salida),
+                           forzados=forz, forz_titulo=args.forz_titulo, subtitulos=subs, audios=audios,
                            vel=velocidad_del_mapa(leer_mapa(salida)))
         except Exception as e:
             print(f"No se pudo muxear: {e}")
@@ -12645,6 +13638,13 @@ def main():
         lista = lista_para_vlc(os.path.splitext(salida)[0] + "_informe.txt", mkv)
         if lista:
             anotar(salida, [lista])
+        if args.solo_video:
+            try:
+                finalizar_solo_video(mkv, salida, en_path, audios=[salida] + [a["ruta"] for a in audios],
+                                     subtitulos=[s["ruta"] for s in subs] + ([forz] if forz else []),
+                                     fuentes=[es_path, en_path, args.subs])
+            except Exception as e:
+                print(f"Aviso: no se limpian los auxiliares: {e}")
         return ", muxeado"
 
     escritos = set()        # informes hechos en esta ejecución: ya dicen su versión en la primera línea
@@ -12685,6 +13685,18 @@ def main():
     for es_path, en_path, salida, sub in trabajos:
         salida = salida or ruta_salida(es_path, args.idioma, pista=args.pista)
         print("\n" + "=" * 78)
+        if args.solo_video and args.muxear is not None:
+            # con --solo-video los auxiliares ya no están: lo que dice que el trabajo está hecho es el MKV final
+            nombre = None
+            if args.plantilla:
+                ep = episodio(os.path.basename(es_path)) or episodio(os.path.basename(en_path))
+                nombre = expandir_plantilla(args.plantilla, ep, nombre_episodio(es_path))
+            destino = (args.muxear if args.muxear and len(trabajos) == 1
+                       else ruta_mux(en_path, titulo=args.mux_titulo, nombre=nombre))
+            if os.path.exists(destino):
+                print(f"Ya existe el vídeo muxeado, no se toca: {destino}")
+                resumen.append((es_path, "vídeo muxeado ya existía"))
+                continue
         existe = [x for x in (salida, sub and os.path.splitext(salida)[0] + os.path.splitext(sub)[1])
                   if x and os.path.exists(x)]
         if args.solo_muxear:

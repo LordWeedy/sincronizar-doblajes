@@ -43,6 +43,12 @@ explica qué hace.)
    (los vídeos en versión original) al recuadro "RAW". Se emparejan solos por episodio (6x05 = S06E05). Si el
    nombre no lleva temporada (numeración absoluta, como "Goleadores 01"), se usa el último
    número suelto del nombre como episodio de la temporada 1.
+   Si solo hay un doblaje y una RAW, van juntos aunque sus nombres no coincidan (la fila sale como
+   "Manual"). Para elegir a mano cuál va con cuál: clic derecho en la fila, "Editar pareja..." (o
+   doble clic), "Intercambiar doblaje y RAW" o "Añadir pareja..."; lo elegido a mano manda sobre los
+   nombres. Al soltar varios vídeos a la vez fuera de los dos recuadros, se pregunta cuál es el
+   doblaje y cuál la RAW. Ningún archivo se queda fuera por no tener pareja: va en su propia fila. Si
+   hay un MKV y un MP4 del mismo episodio, el MKV va con el doblaje y el otro en su fila.
 2. Pulsa "Sincronizar".
 3. Por cada episodio se crean, junto al doblaje:
      ..._[es-ES]_SYNC.mka (audio sincronizado)   -> se muxea con delay 0
@@ -55,6 +61,11 @@ explica qué hace.)
        ya iba en ese formato y con los mismos canales; si no, unos altos según los canales (AAC
        192 estéreo / 320 en 5.1, AC3 224 / 320, Opus 160 / 320). También se pueden elegir (en FLAC
        no hay: no pierde nada).
+       "Original" vuelve a codificar cada pista con sus propios parámetros (su códec, frecuencia,
+       canales, distribución, perfil, bits y bitrate): el codificador se prueba antes de montar
+       y lo que sale se comprueba. Lo que ffmpeg no puede rehacer (Atmos, DTS-HD, DTS:X, algunos
+       perfiles AAC) da error en vez de bajar a otro perfil sin avisar. Con "Original" no se
+       eligen ni los canales ni los kb/s. (Idea y código de un compañero.)
        En "Canales del audio", "Como el castellano" (de serie) deja los que traiga; "Estéreo 2.0"
        pasa a estéreo: un mono va igual a los dos lados y un 5.1 se mezcla como es habitual (el
        central y los traseros a -3 dB, sin el subgrave; si así saturase, se baja todo lo justo y
@@ -77,6 +88,17 @@ explica qué hace.)
    {ep} se cambia por 1x03 ({sxe} por S01E03) y {nombre} por el nombre del episodio (sacado del título del
    castellano o de su nombre de archivo; clic derecho en la fila para corregirlo). Vacío:
    el .mkv se llama como el original y lleva el título del castellano, si lo tiene.
+   Con "Dejar solo el vídeo final" (desmarcada de serie), tras muxear se comprueba el .mkv nuevo
+   (que tiene vídeo y todas las pistas que tocan) y solo entonces se borran los archivos de trabajo
+   de ese episodio: el .mka, sus otras pistas, sus subtítulos y el informe. El doblaje y la RAW no
+   se borran nunca; si la comprobación falla, se conserva todo. Ojo: sin el informe ya no se puede
+   volver a muxear ese audio ni reajustar sus subtítulos. (Idea y código de un compañero.)
+   Con "Mantener el vídeo de la RAW fijo" (desmarcada de serie), si el doblaje va a otra velocidad
+   no se cambian los fps de la RAW ni se pasan sus audios a AC3: es el castellano (con sus otras
+   pistas, sus forzados y sus subtítulos) el que se lleva al reloj de la RAW, en una sola
+   codificación; con PAL (un 4 %), también cambia su tono, como en una emisión PAL. Sirve también
+   para juntar en una RAW dos doblajes de archivos distintos: se hace el primero con esto marcado y
+   el .mkv que sale se usa como RAW del segundo. (Idea y código de un compañero.)
 4. Mira primero los avisos "REVISAR" (algo puede estar mal); los demás puntos en naranja conviene
    escucharlos. Para no tener que buscarlos, junto al .mkv (o al audio, si no se muxea) queda
    "... - revisar.xspf": una lista para VLC con un trozo por cada punto (de 4 s antes a 8 s
@@ -93,6 +115,11 @@ Si no hay cortes ni rellenos, el doblaje se copia tal cual y no se carga entero.
 montarlo y es grande (una película en 5.1), se trabaja en una carpeta temporal del disco en vez
 de en la memoria, para que el equipo no se quede sin RAM: hacen falta unos 12 GB libres en C:
 para una película de hora y media en 5.1. La carpeta se borra al terminar.
+Hasta la 1.4.23, las miniaturas de la imagen que se usan para comparar (unos 30 MB por episodio
+y 850 MB por película en 1080p) se quedaban en la carpeta temporal de Windows en cada análisis con
+imagen, sin avisar. Desde la 1.4.24 se borran al terminar, y lo que quedara de antes (o de un
+análisis cortado) se borra solo al empezar el siguiente: "Temporales de análisis anteriores
+borrados: ..." (solo lo del programa y de más de 6 horas).
 
 VARIAS PISTAS DE AUDIO (TODO AUTOMÁTICO)
 No hace falta saber qué pistas trae cada archivo: el programa lo averigua solo.
@@ -201,8 +228,9 @@ se rellena con él: se oía un poco de inglés que luego repetía el castellano.
 
 RUIDO DE LA CINTA (DOBLAJES DE VHS)
 Con la casilla "VHS: limpiar el ruido de la cinta" el castellano se limpia antes de
-montarlo (lo hace limpiar_vhs.py, que tiene que estar en esta misma carpeta). Todo se mide en el
-propio audio; quita:
+montarlo (lo hace limpiar_vhs.py, que tiene que estar en esta misma carpeta), también si no hay
+ningún corte (hasta la 1.4.23, sin cortes ni rellenos salía tal cual, sin limpiar; lo vio un
+compañero). Todo se mide en el propio audio; quita:
 - la continua: un desplazamiento que no se oye, pero que daba un golpecito en cada empalme con el
   audio original;
 - los cortes de la captura (el audio a cero de golpe): se tapan con el ruido de la propia cinta y
@@ -300,6 +328,11 @@ Al final del informe sale cuánto ha tardado y en qué: "Tiempo: 14 min 5 s (lee
 "Tiempo total, con el muxeado". Si algo falla, debajo del error sale "Tiempo hasta el error", con
 el mismo desglose. En la GUI va en la fila "Tiempo" del episodio y en la lista. Si un análisis
 tarda mucho o falla, ese dato ayuda a saber en qué parte.
+Desde la 1.4.24, los cambios de plano se empiezan a leer en segundo plano mientras se mide el
+audio ("Cambios de plano leídos en 14 min 32 s, mientras se medía el audio (ha hecho falta
+esperar 9 min 10 s)"): ffmpeg va con prioridad baja (solo usa lo que el audio deja libre) y el
+resultado es el mismo, bit a bit. Si al final la imagen no hace falta, se para. Con una guía no
+se adelanta: si encaja en todo el episodio los vídeos no se leen, y eso no se sabe hasta medirla.
 Ya se leen bien dos clases de vídeos que antes daban "no se ha podido leer el vídeo" al cabo del
 rato: los originales con código de tiempo (algunos WEB) y los que traen mal puestos los datos de
 color.
@@ -316,7 +349,9 @@ Si el vídeo del doblaje trae los forzados (carteles, canciones) grabados en la 
 abajo de la imagen (letra blanca o amarilla con borde negro; un logo fijo de la cadena, como el
 "+18", no estorba), los lee con el OCR de Windows y los guarda en
 ..._[es-ES]_SYNC_forzados.srt, con los mismos cortes que el audio. Al muxear van como primer
-subtítulo, forzado y predeterminado, con el mismo idioma que el audio.
+subtítulo, forzado y predeterminado, con el mismo idioma que el audio, y son el único
+predeterminado (hasta la 1.4.23, un subtítulo del doblaje que ya lo era también salía marcado y
+el reproductor elegía ese). Lo mismo con los forzados de lo que va en VO.
 - El OCR de Windows viene con Windows 10 y 11; lee en el idioma del muxeado (es-ES) si Windows
   lo tiene instalado, que es lo normal en un Windows en español.
 - Tarda entre uno y tres minutos por episodio, según la resolución del vídeo.
@@ -660,6 +695,15 @@ Al final del informe (y en la GUI) los avisos van en dos grupos:
     encuentra algo).
 El "desfase residual" de un tramo medido con la imagen solo se avisa a partir de un fotograma y
 10 ms (50 ms a 25 fps): por debajo es el redondeo a fotogramas, no un error.
+Desde la 1.4.24, con faster-whisper instalado, el resultado entero se repasa con su detector de
+voz (que no toma un golpe ni la música por voz): los actores de doblaje siguen los labios, así que
+donde habla el original tiene que hablar el castellano, y al revés ("Voz contra voz: ..."). Se
+avisa, para revisar, de una frase que parece ir descolocada (el castellano habla donde el original
+calla y, cerca, el original habla donde el castellano calla; solo si alrededor el castellano sigue a
+la voz del original, porque con otro diálogo que no la sigue eso pasa por casualidad) y de 5 s o más
+en que solo habla uno de los dos mientras el otro calla de verdad (castellano que falta o que
+sobra). Lo que va con el original (los rellenos) no cuenta. Sin faster-whisper, el informe dice que
+no se comprueba.
 
 PRUEBAS DEL PROGRAMA (PARA QUIEN LO MODIFIQUE)
 probar_sincronizador.py fabrica casos con la respuesta conocida a partir de vídeos cortos, los

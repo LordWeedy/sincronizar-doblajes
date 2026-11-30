@@ -10,9 +10,9 @@ reparten: son los del autor). Sin ella, --sin-videos pasa solo las pruebas suelt
 nada; las que necesitan un vídeo se saltan). Tarda unos minutos (vídeos de 1-4 min en SD). Los archivos fabricados van
 a una carpeta temporal que se borra al final (con --conservar se deja, para mirar un fallo). Termina con código 1 si
 algún caso falla."""
-import argparse, ast, builtins, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.23'
+VERSION = '1.4.24'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -214,6 +214,10 @@ def casos(c, tmp):
     def limpio():
         ffmpeg("-i", base, "-map", "0:a:0", "-ac", "2", "-c:a", "flac", t("limpio.mka"))
         return t("limpio.mka"), base
+
+    def limpio_vhs():
+        ffmpeg("-i", base, "-map", "0:a:0", "-ac", "2", "-c:a", "flac", t("limpio_vhs.mka"))
+        return t("limpio_vhs.mka"), base, ["--limpiar"]
 
     def desfase():
         ffmpeg("-i", base, "-map", "0:a:0", "-ac", "2", "-af", "adelay=1500|1500", "-c:a", "flac", t("desfase.mka"))
@@ -745,6 +749,10 @@ def casos(c, tmp):
     return [
         ("limpio", "el mismo audio: ni cortes ni nada que revisar", limpio,
          [sin_error, inicio(0, 5), cortes(0), verificacion(5), nada_que_revisar]),
+        # (1.4.24, lo vio un compañero del usuario) con la limpieza del ruido VHS y sin cortes ni rellenos, el castellano
+        # salía intacto, sin limpiar: la limpieza también obliga a recodificar
+        ("limpiar_sin_cortes", "con la limpieza VHS y sin cortes, el castellano sale limpio, no intacto", limpio_vhs,
+         [sin_error, cortes(0), contiene("se limpia el ruido VHS"), no_contiene("intacto, sin recodificar")]),
         ("desfase", "1,5 s tarde en todo el episodio", desfase,
          [sin_error, inicio(-1500, 10), cortes(0), nada_que_revisar]),
         ("sobra_2s", "2 s repetidos en el 1:00: un recorte ahí", sobra,
@@ -1913,6 +1921,253 @@ def pruebas_sueltas(carpeta=CARPETA):
         fallos.append("bien medido, cambia algo")
     out.append(("repeticiones", "dos trozos del doblaje en el mismo sitio del original: se queda el que dice la imagen "
                                 "(o el largo) y lo que no está en el original va en el recorte", fallos))
+    # formato «Original»: una pista E-AC3 5.1 y otra FLAC de 24 bits se vuelven a codificar con sus mismos parámetros
+    # (códec, frecuencia, canales, distribución, bits y bitrate) y se rechaza lo que no se puede conservar
+    fallos = []
+    with tempfile.TemporaryDirectory(prefix="formato_original_") as d:
+        fs = 48000
+        t = np.arange(fs * 2) / fs
+        senal = lambda ch: np.column_stack([0.15 * np.sin(2 * np.pi * (200 + 90 * i) * t)
+                                            for i in range(ch)]).astype(np.float32)
+        for codec, layout, ch, extra in (("eac3", "5.1(side)", 6, ["-b:a", "256000"]),
+                                         ("flac", "stereo", 2, ["-sample_fmt", "s32", "-bits_per_raw_sample", "24"])):
+            fuente = os.path.join(d, f"fuente_{codec}.mka")
+            r = subprocess.run(["ffmpeg", "-v", "error", "-f", "f32le", "-ar", str(fs), "-ch_layout", layout, "-i", "-",
+                                "-c:a", sd.ENCODERS_ORIGINALES[codec]] + extra + [fuente],
+                               input=senal(ch).tobytes(), capture_output=True)
+            if r.returncode:
+                fallos.append(f"{codec}: no se pudo fabricar la fuente ({r.stderr.decode(errors='replace')[-200:]})")
+                continue
+            st = sd.probe_audio(fuente)
+            salida = os.path.join(d, f"salida_{codec}.mka")
+            try:
+                plan = sd.preparar_original(fuente, st, salida, lambda *_: None)
+                sd.codificar_original(senal(ch), plan, salida, lambda *_: None)
+                real = sd.probe_audio(salida)
+            except Exception as e:
+                fallos.append(f"{codec}: revienta ({e})")
+                continue
+            for campo in ("codec_name", "sample_rate", "channels", "channel_layout"):
+                if str(real.get(campo)) != str(st.get(campo)):
+                    fallos.append(f"{codec}: {campo} {st.get(campo)} -> {real.get(campo)}")
+            if codec == "flac" and sd.bits_audio(real) != 24:
+                fallos.append(f"flac: sale con {sd.bits_audio(real)} bits en vez de 24")
+            try:
+                sd.codificar_original(senal(ch), plan, salida, lambda *_: None)
+                fallos.append(f"{codec}: sobrescribe un audio que ya existe")
+            except RuntimeError:
+                pass
+        try:
+            sd.preparar_original("x.mka", dict(codec_name="truehd", profile="Dolby TrueHD + Dolby Atmos", _n=1,
+                                               sample_rate="48000", channels=8), "y.mka", lambda *_: None)
+            fallos.append("acepta Atmos (no se puede reconstruir)")
+        except RuntimeError:
+            pass
+        try:
+            sd.sincronizar("a.mka", "b.mkv", os.path.join(d, "c.mka"), formato="original", canales="2.0")
+            fallos.append("el formato Original acepta cambiar los canales")
+        except ValueError:
+            pass
+    out.append(("formato_original", "el formato «Original» conserva los parámetros de cada pista o da error", fallos))
+    # referencia fija (--mantener-original): el mapa pasa al reloj del original (velocidad 1: el vídeo no se toca)
+    fallos = []
+    mapa = dict(pre=1.0, k=0.001, L=[0.5, 2.0], inicios=[0.0, 60.0], fines=[60.0, 120.0], vel=[25, 24],
+                curva=[[0.0, 0.0], [100.0, 1.0]])
+    f = sd.Fraction(25, 24)
+    nuevo = sd.mapa_al_original(mapa, f)
+    if nuevo["vel"] != [1, 1] or sd.velocidad_del_mapa(nuevo) != 1:
+        fallos.append(f"velocidad {nuevo['vel']}")
+    if abs(nuevo["pre"] - float(f)) > 1e-9 or abs((1 + nuevo["k"]) - 1.001 * float(f)) > 1e-9:
+        fallos.append(f"pre/k: {nuevo['pre']}, {nuevo['k']}")
+    if [round(x, 9) for x in nuevo["L"]] != [round(x * float(f), 9) for x in mapa["L"]]:
+        fallos.append(f"L: {nuevo['L']}")
+    if nuevo["velocidad_doblaje"] != [25, 24] or not nuevo["referencia_fija"]:
+        fallos.append("no apunta la velocidad del doblaje")
+    with tempfile.TemporaryDirectory(prefix="referencia_fija_") as d:
+        x = np.random.default_rng(0).uniform(-0.2, 0.2, (48000, 2)).astype(np.float32)
+        try:
+            with sd.muestras_al_original(x, 48000, f) as y:
+                n = len(y)
+            if abs(n - round(len(x) * float(f))) > 4:
+                fallos.append(f"muestras: {n} en vez de {round(len(x) * float(f))}")
+        except Exception as e:
+            fallos.append(f"muestras: revienta ({e})")
+        srt = os.path.join(d, "s.srt")
+        with open(srt, "w", encoding="utf-8") as fh:
+            fh.write("1\n00:00:24,000 --> 00:00:48,000\nHola\n")
+        sd.escalar_subtitulo(srt, f)
+        with open(srt, encoding="utf-8") as fh:
+            if "00:00:25,000 --> 00:00:50,000" not in fh.read():
+                fallos.append("el subtítulo no pasa al reloj del original")
+    if sd.referencia_requiere_cambio():
+        fallos.append("sin --mantener-original pide cambiar el reloj")
+    out.append(("referencia_fija", "con el original fijo, mapa, muestras y subtítulos van a su reloj", fallos))
+    # --solo-video: tras verificar el MKV solo se borran los auxiliares de ese trabajo, nunca las entradas; si el MKV
+    # no tiene las pistas esperadas, no se borra nada
+    fallos = []
+    with tempfile.TemporaryDirectory(prefix="solo_video_") as d:
+        ori, dob = os.path.join(d, "Serie 1x01.mkv"), os.path.join(d, "Serie 1x01 castellano.mka")
+        salida = os.path.join(d, "Serie 1x01 castellano_[es-ES]_SYNC.mka")
+        mkv = os.path.join(d, "Serie 1x01 [Dual].mkv")
+        hechos = [subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=25:d=1", "-f",
+                                  "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "1", "-c:v", "mpeg4", "-c:a",
+                                  "flac", ori], capture_output=True).returncode,
+                  subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "1",
+                                  "-c:a", "flac", salida], capture_output=True).returncode,
+                  subprocess.run(["ffmpeg", "-v", "error", "-i", ori, "-i", salida, "-map", "0", "-map", "1", "-c",
+                                  "copy", mkv], capture_output=True).returncode]
+        if any(hechos):
+            fallos.append("no se pudieron fabricar los archivos")
+        else:
+            informe = os.path.splitext(salida)[0] + "_informe.txt"
+            srt = os.path.splitext(salida)[0] + ".srt"
+            ajeno = os.path.join(d, "otro_informe.txt")
+            for ruta in (informe, srt, ajeno, dob):
+                open(ruta, "w").close()
+            try:
+                sd.finalizar_solo_video(mkv, salida, ori, audios=[salida, salida], subtitulos=[srt], fuentes=[dob],
+                                        p=lambda *_: None)
+                fallos.append("con una pista de menos en el MKV, borra")
+            except RuntimeError:
+                pass
+            if not all(os.path.exists(x) for x in (salida, informe, srt)):
+                fallos.append("con la verificación fallida ha borrado algo")
+            sd.finalizar_solo_video(mkv, salida, ori, audios=[salida], subtitulos=[], fuentes=[dob, ori],
+                                    p=lambda *_: None)
+            if any(os.path.exists(x) for x in (salida, informe)):
+                fallos.append("no borra el audio sincronizado o su informe")
+            if not all(os.path.exists(x) for x in (ori, dob, mkv, ajeno, srt)):
+                fallos.append("borra algo que no es suyo (entradas, MKV, otros archivos o lo no muxeado)")
+    out.append(("solo_video", "--solo-video verifica el MKV y solo borra los auxiliares de ese trabajo", fallos))
+    # (1.4.24; El increíble Hulk 1x02: «no pusiste los forzados como predeterminados») con forzados, ellos son el único
+    # subtítulo predeterminado: el del doblaje que ya lo era deja de serlo (el reproductor elegía ese); con mkvmerge y
+    # con ffmpeg
+    fallos = []
+    with tempfile.TemporaryDirectory(prefix="forzados_pred_") as d:
+        raw_p, aud_p = os.path.join(d, "raw.mkv"), os.path.join(d, "cast.mka")
+        forz_p, sub_p = os.path.join(d, "forz.srt"), os.path.join(d, "sub.srt")
+        hechos = [subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=25:d=2", "-f",
+                                  "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "2", "-c:v", "mpeg4", "-c:a", "flac",
+                                  raw_p], capture_output=True).returncode,
+                  subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "2",
+                                  "-c:a", "flac", aud_p], capture_output=True).returncode]
+        for ruta in (forz_p, sub_p):
+            with open(ruta, "w", encoding="utf-8") as fh:
+                fh.write("1\n00:00:00,500 --> 00:00:01,500\nHola\n")
+        if any(hechos):
+            fallos.append("no se pudieron fabricar los archivos")
+        else:
+            subs_p = [dict(ruta=sub_p, idioma="spa", titulo="Español", pred=True, forz=False, cod="UTF-8")]
+            antes_mkv = sd.ruta_mkvmerge
+            try:
+                for con, ruta_mkv in (("mkvmerge", antes_mkv), ("ffmpeg", lambda: None)):
+                    if con == "mkvmerge" and not antes_mkv():
+                        continue
+                    sd.ruta_mkvmerge = ruta_mkv
+                    mkv_p = os.path.join(d, f"final_{con}.mkv")
+                    sd.muxear(raw_p, aud_p, mkv_p, forzados=forz_p, subtitulos=subs_p, p=lambda *_: None)
+                    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries",
+                                        "stream_disposition=default,forced:stream_tags=title", "-of", "json", mkv_p],
+                                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+                    pred = [(s.get("tags") or {}).get("title") for s in json.loads(r.stdout or "{}").get("streams", [])
+                            if (s.get("disposition") or {}).get("default")]
+                    if pred != ["Forzados"]:
+                        fallos.append(f"con {con}: predeterminados {pred} (solo tendrían que ser los forzados)")
+            except Exception as e:
+                fallos.append(f"revienta ({type(e).__name__}: {e})")
+            finally:
+                sd.ruta_mkvmerge = antes_mkv
+    out.append(("forzados_predeterminados", "con forzados, ellos son el único subtítulo predeterminado del vídeo muxeado",
+                fallos))
+    # (1.4.24; del PR de un compañero del usuario) cómo empareja la ventana, sin abrirla: un doblaje y una RAW solos van
+    # juntos aunque los nombres no coincidan («Manual»); con número de episodio, por él; dos de cada sin número no se
+    # emparejan solos y no se pierde ninguno; MKV y MP4 del mismo episodio, el MKV con el doblaje y el MP4 en su fila;
+    # una pareja elegida a mano manda (también al intercambiarlos), y el mismo archivo para los dos no vale
+    fallos = []
+    try:
+        import types
+        import Sincronizar_Doblaje_Gui as gui
+
+        def ventana(entradas):
+            a = types.SimpleNamespace(trabajos=[], archivos_media=set())
+            for nombre in ("_place", "_unir_pareja_unica", "_recoger_filas_sueltas", "_asignar_pareja", "_auto_subs"):
+                setattr(a, nombre, getattr(gui.App, nombre).__get__(a))
+            for ruta, rol in entradas:
+                a._place(ruta, rol, sd.episodio(os.path.basename(ruta)))
+            a._unir_pareja_unica()
+            return a
+        filas = lambda a: sorted((os.path.basename(j.doblaje or ""), os.path.basename(j.original or ""), j.etiqueta())
+                                 for j in a.trabajos)
+        r = lambda n: os.path.join(tempfile.gettempdir(), "parejas_no_existe", n)
+        for nombre, entradas, esperado in (
+                ("un doblaje y una RAW solos, con nombres distintos",
+                 [(r("Pelicula castellano.mka"), "doblaje"), (r("Movie original.mkv"), "original")],
+                 [("Pelicula castellano.mka", "Movie original.mkv", "Manual")]),
+                ("por el número de episodio",
+                 [(r("Serie 1x02 castellano.mka"), "doblaje"), (r("Serie 1x01 castellano.mka"), "doblaje"),
+                  (r("Show S01E01.mkv"), "original"), (r("Show S01E02.mkv"), "original")],
+                 [("Serie 1x01 castellano.mka", "Show S01E01.mkv", "1x01"),
+                  ("Serie 1x02 castellano.mka", "Show S01E02.mkv", "1x02")]),
+                ("dos de cada sin número: sin emparejar y sin perder ninguno",
+                 [(r("Uno castellano.mka"), "doblaje"), (r("Dos castellano.mka"), "doblaje"),
+                  (r("Movie A.mkv"), "original"), (r("Movie B.mkv"), "original")],
+                 [("", "Movie A.mkv", "—"), ("", "Movie B.mkv", "—"), ("Dos castellano.mka", "", "—"),
+                  ("Uno castellano.mka", "", "—")]),
+                ("MKV y MP4 del mismo episodio",
+                 [(r("Serie 1x03 castellano.mka"), "doblaje"), (r("Serie 1x03.mp4"), "original"),
+                  (r("Serie 1x03.mkv"), "original")],
+                 [("", "Serie 1x03.mp4", "1x03"), ("Serie 1x03 castellano.mka", "Serie 1x03.mkv", "1x03")])):
+            a = ventana(entradas)
+            if filas(a) != sorted(esperado):
+                fallos.append(f"{nombre}: {filas(a)}")
+        a = ventana([(r("Serie 1x04 castellano.mka"), "doblaje"), (r("Serie 1x04.mkv"), "original")])
+        j = a.trabajos[0]
+        a._asignar_pareja(j.original, j.doblaje, j)
+        if (os.path.basename(j.doblaje), os.path.basename(j.original), j.etiqueta()) != \
+                ("Serie 1x04.mkv", "Serie 1x04 castellano.mka", "Manual"):
+            fallos.append(f"al intercambiarlos: {filas(a)}")
+        try:
+            a._asignar_pareja(j.doblaje, j.doblaje, j)
+            fallos.append("acepta el mismo archivo como doblaje y RAW")
+        except ValueError:
+            pass
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("parejas", "la ventana empareja por episodio, o a mano, sin perder archivos", fallos))
+    # (1.4.24; El increíble Hulk 1x02: dos frases 8 s antes y, donde se dicen, silencio, sin que nada avisara)
+    # voz_contra_voz con las voces fabricadas de un episodio de 120 s: frases cada 6 s, el castellano 0,2-0,3 s más
+    # tarde y más largo o más corto (lo normal en un doblaje): nada; una frase 8 s antes: descolocada; una que el
+    # castellano no tiene, de 6 s: falta castellano, salvo que ahí vaya un relleno con el original
+    fallos = []
+    ori_v = [(t, t + 2.5) for t in np.arange(5.0, 110.0, 6.0)]
+    cast_v = [(a + 0.3, b + (0.2 if i % 2 else -0.3)) for i, (a, b) in enumerate(ori_v)]
+    callado, con_musica = np.full(12001, -70.0), np.full(12001, -20.0)
+    for nombre_v, cast_x, ori_x, excluir_v, esperado, nivel_c in (
+            ("un doblaje normal", cast_v, ori_v, [], [], None),
+            ("una frase 8 s antes", [x for x in cast_v if not 52 < x[0] < 54] + [(45.0, 47.6)], ori_v, [],
+             ["puede ir descolocado"], None),
+            ("6 s que el castellano no tiene (y calla)", cast_v, ori_v + [(111.0, 117.0)], [], ["¿falta castellano?"],
+             callado),
+            ("lo mismo con música en el castellano (el detector no oye voz, pero no calla)", cast_v,
+             ori_v + [(111.0, 117.0)], [], [], con_musica),
+            ("lo mismo con un relleno ahí", cast_v, ori_v + [(111.0, 117.0)], [(110.5, 117.5)], [], callado)):
+        av = sd.voz_contra_voz(cast_x, ori_x, 120.0, excluir_v, nivel_c)
+        if [any(e in a[2] for a in av) for e in esperado] != [True] * len(esperado) or len(av) != len(esperado):
+            fallos.append(f"{nombre_v}: {[a[2] for a in av]}")
+    # otro diálogo, que no sigue la voz del original (la prueba estereo_otro_dialogo: cuatro «descolocadas» por
+    # casualidad), con lo mismo que la frase 8 s antes: el castellano calla donde habla el original (53-55,5) y habla 9 s
+    # antes, donde el original calla; alrededor, lo que no casan es lo de la casualidad: nada
+    rng, otro, t_v = np.random.default_rng(7), [], 0.5
+    while t_v < 118.0:
+        largo = float(rng.uniform(1.5, 3.5))
+        otro.append((t_v, min(t_v + largo, 119.5)))
+        t_v += largo + float(rng.uniform(0.5, 3.0))
+    otro = [x for x in otro if x[1] < 43.6 or x[0] > 55.9] + [(44.0, 46.6)]
+    av = sd.voz_contra_voz(otro, ori_v, 120.0, [], con_musica, con_musica)
+    if av:
+        fallos.append(f"otro diálogo: {[a[2] for a in av]}")
+    out.append(("voz_contra_voz", "donde el original habla y el castellano calla (o al revés) se avisa: frase "
+                                  "descolocada, castellano que falta o que sobra; un doblaje normal no", fallos))
     # un nombre sin definir solo revienta al pasar por esa línea (así se paró la tanda de «solo subtítulos» de la GUI
     # tras el primer episodio, 23-10-2026): se buscan en todos los archivos del programa sin ejecutarlos
     fallos = [f"{os.path.basename(f)}, línea {ln} ({func}): «{nombre}» no existe"
