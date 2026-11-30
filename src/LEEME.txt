@@ -704,6 +704,9 @@ la voz del original, porque con otro diálogo que no la sigue eso pasa por casua
 en que solo habla uno de los dos mientras el otro calla de verdad (castellano que falta o que
 sobra). Lo que va con el original (los rellenos) no cuenta. Sin faster-whisper, el informe dice que
 no se comprueba.
+Desde la 1.4.25, antes de avisar de una frase descolocada se vuelve a pasar el detector solo en los
+dos trozos que callan: si ahí oye voz, no calla de verdad y no se avisa. Pasado al episodio entero
+a veces pierde una frase (gritos con música), y eso daba avisos falsos.
 
 PRUEBAS DEL PROGRAMA (PARA QUIEN LO MODIFIQUE)
 probar_sincronizador.py fabrica casos con la respuesta conocida a partir de vídeos cortos, los

@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.24'
+VERSION = '1.4.25'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -2166,6 +2166,26 @@ def pruebas_sueltas(carpeta=CARPETA):
     av = sd.voz_contra_voz(otro, ori_v, 120.0, [], con_musica, con_musica)
     if av:
         fallos.append(f"otro diálogo: {[a[2] for a in av]}")
+    # (1.4.25; el latino del Hulk 1x02, 51:44: una pareja falsa donde el detector, pasado a trozos de 5 minutos, no
+    # había oído una frase de cada uno) la frase 8 s antes solo es descolocada si, con el detector solo ahí, el
+    # castellano calla donde habla el original (53-55,5) y el original donde habla el castellano (45-47,6)
+    frase8 = [x for x in cast_v if not 52 < x[0] < 54] + [(45.0, 47.6)]
+    preguntas = []
+    for nombre_v, confirmar_v, esperado in (
+            ("frase 8 s antes, los dos callan de verdad", lambda lado, a, b: preguntas.append((lado, a, b)) or 0.0, True),
+            ("frase 8 s antes, pero ahí el original habla", lambda lado, a, b: 0.9 if lado == "original" else 0.0, False),
+            ("frase 8 s antes, pero ahí el castellano habla", lambda lado, a, b: 0.9 if lado == "castellano" else 0.0,
+             False)):
+        try:
+            av = sd.voz_contra_voz(frase8, ori_v, 120.0, [], None, None, confirmar_v)
+        except Exception as e:
+            fallos.append(f"{nombre_v}: revienta ({type(e).__name__}: {e})")
+            continue
+        if any("descolocado" in a[2] for a in av) != esperado:
+            fallos.append(f"{nombre_v}: {[a[2] for a in av]}")
+    if not (any(lado == "castellano" and 52.5 <= a <= 53.5 for lado, a, b in preguntas)
+            and any(lado == "original" and 44.5 <= a <= 45.5 for lado, a, b in preguntas)):
+        fallos.append(f"confirma otros trozos: {preguntas}")
     out.append(("voz_contra_voz", "donde el original habla y el castellano calla (o al revés) se avisa: frase "
                                   "descolocada, castellano que falta o que sobra; un doblaje normal no", fallos))
     # un nombre sin definir solo revienta al pasar por esa línea (así se paró la tanda de «solo subtítulos» de la GUI

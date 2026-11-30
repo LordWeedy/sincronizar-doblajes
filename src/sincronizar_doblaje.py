@@ -54,7 +54,7 @@ from scipy import fft as sp_fft
 import limpiar_vhs
 import forzados_vo
 
-VERSION = '1.4.24'
+VERSION = '1.4.25'
 
 
 def _version_programa():
@@ -5554,9 +5554,9 @@ def voz_db(es, fs, a, b):
 SILERO_MARGEN = 0.05         # s alrededor de lo que Silero da por voz
 
 
-def voz_silero_en(x, fs, a, b):
+def voz_silero_en(x, fs, a, b, umbral=0.5):
     """[(desde, hasta)] (s) de lo que el detector de voz de Whisper (Silero) da por voz en x (muestras a fs, con
-    canales o no) entre a y b (s); None sin faster-whisper."""
+    canales o no) entre a y b (s), con su umbral (0,5 el de serie; más bajo, más sensible); None sin faster-whisper."""
     try:
         from faster_whisper.vad import VadOptions, get_speech_timestamps
     except Exception:
@@ -5566,7 +5566,8 @@ def voz_silero_en(x, fs, a, b):
         return []
     z = a_16k(x[i0:i1], fs)
     return [(i0 / fs + v["start"] / 16000, i0 / fs + v["end"] / 16000)
-            for v in get_speech_timestamps(z, VadOptions(min_silence_duration_ms=100, speech_pad_ms=0))]
+            for v in get_speech_timestamps(z, VadOptions(threshold=umbral, min_silence_duration_ms=100,
+                                                         speech_pad_ms=0))]
 
 
 # Voz contra voz (1.4.24; el fallo del Hulk 1x02 que nada veía, 27-11-2026: dos frases 8 s antes y, donde se dicen, el
@@ -5586,15 +5587,25 @@ VOZ_AZAR = (5, 7, 10, 14, 20)   # desplazado ±5-20 s). Con otro diálogo, que n
                             # casualidad (la prueba estereo_otro_dialogo: cuatro, con el 72-92 %); una frase llevada 4-12
                             # s donde el original calla, en los casos reales de las pruebas, da el 4-50 % (Iron Man,
                             # donde el detector apenas oye la voz del original, el 65 %: ahí no se avisa)
-VOZ_SOLA = 5.0              # s de un solo lado, sin pareja, para avisar...
+VOZ_CONFIRMA_UMBRAL = 0.5   # ...y si los dos lados que callan callan de verdad: el detector, solo ahí (±3 s), no oye
+VOZ_CONFIRMA = 0.3          # voz en el 30 % de cada uno. Pasado a trozos de 5 minutos, a veces pierde una frase (lo que
+                            # suena antes cuenta): en el latino del Hulk 1x02, en el 51:44, una pareja falsa con el
+                            # doblaje frase a frase con el inglés (gritos con música); solo ahí, el 86 % y el 71 %; en un
+                            # desajuste de verdad del mismo latino (64:27 y 64:39), el 0 % y el 0 %. Con 26 frases del
+                            # castellano descolocadas en su audio, avisan 19 (20 sin confirmar: en la otra, donde se
+                            # quedaba callado el castellano, había voz que esa pasada no oía, el 35 %). Más sensible
+                            # (0,35) perdía una más
+VOZ_SOLA = 5.0             # s de un solo lado, sin pareja, para avisar...
 VOZ_CALLA = -40.0           # ...si el otro calla de verdad ahí (dB, su nivel mediano): con música o ruido sonando, que
                             # el detector no oiga voz no dice nada (la prueba «otra mezcla», con la fase al azar)
 
 
-def voz_contra_voz(voz_cast, voz_ori, duracion, excluir=(), nivel_cast=None, nivel_ori=None):
+def voz_contra_voz(voz_cast, voz_ori, duracion, excluir=(), nivel_cast=None, nivel_ori=None, confirmar=None):
     """voz_cast, voz_ori: [(desde, hasta)] (s del resultado) donde hablan el castellano (ya montado, sin rellenos) y
     el original; excluir: [(desde, hasta)] que van con el original (rellenos); nivel_cast, nivel_ori: su nivel en dB
-    cada 10 ms (o None). Devuelve los avisos [(desde, hasta, texto)]."""
+    cada 10 ms (o None); confirmar(lado, desde, hasta): qué parte de ese trozo tiene voz del lado («castellano» u
+    «original») con el detector solo ahí (VOZ_CONFIRMA_UMBRAL), o None para no confirmar. Devuelve los avisos [(desde,
+    hasta, texto)]."""
     calla = lambda nivel, a, b: nivel is None or (len(nivel[int(a * 100):int(b * 100)]) and
                                                   float(np.median(nivel[int(a * 100):int(b * 100)])) < VOZ_CALLA)
     n = int(np.ceil(duracion * 100)) + 1
@@ -5650,8 +5661,12 @@ def voz_contra_voz(voz_cast, voz_ori, duracion, excluir=(), nivel_cast=None, niv
         cand = [(abs(c0 - a0), j) for j, (c0, c1) in enumerate(tc) if j not in usados_c and c1 - c0 >= VOZ_DESCOLOCADA
                 and abs(c0 - a0) <= VOZ_PAREJA
                 and max(c1 - c0, a1 - a0) <= VOZ_PROPORCION * min(c1 - c0, a1 - a0) and sigue(a0, a1, c0, c1)]
-        if cand:
-            j = min(cand)[1]
+        # (la más cercana cuyos dos lados callan de verdad: el castellano en a0-a1, el original en la suya)
+        if cand and confirmar is not None and confirmar("castellano", a0, a1) >= VOZ_CONFIRMA:
+            cand = []
+        j = next((j for _, j in sorted(cand) if confirmar is None or confirmar("original", *tc[j]) < VOZ_CONFIRMA),
+                 None)
+        if j is not None:
             c0, c1 = tc[j]
             usados_o.add(i)
             usados_c.add(j)
@@ -5707,8 +5722,17 @@ def comprobar_voces(out, fs, pre, voz16, vel, duracion, excluir=()):
     # (el nivel del original, cada 10 ms de su tiempo, al del resultado: a 1/vel)
     t_res = np.arange(int(duracion * 100)) / 100 * float(vel)
     nivel_o = vo[1][np.minimum((t_res * 100).astype(int), len(vo[1]) - 1)] if len(vo[1]) else None
+
+    def confirmar(lado, a, b):
+        """Qué parte de a-b (s del resultado) tiene voz del lado con el detector solo ahí, ±3 s, y más sensible."""
+        if lado == "castellano":
+            x, f, t0, t1 = out[pre:], fs, a, b
+        else:                   # (el original, a su velocidad)
+            x, f, t0, t1 = np.memmap(voz16, np.float32, "r"), 16000, a * float(vel), b * float(vel)
+        sv = voz_silero_en(x, f, t0 - 3.0, t1 + 3.0, VOZ_CONFIRMA_UMBRAL) or []
+        return sum(max(0.0, min(e, t1) - max(s, t0)) for s, e in sv) / max(t1 - t0, 1e-6)
     return voz_contra_voz(vc[0], [(a / float(vel), b / float(vel)) for a, b in vo[0]], duracion, excluir,
-                          vc[1], nivel_o)
+                          vc[1], nivel_o, confirmar)
 
 
 def pausa_frase(es, fs, t, hacia, tope, zona=PAUSA_ZONA):
