@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.25'
+VERSION = '1.4.26'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -81,10 +81,18 @@ def segundos(mmss):
 
 def leer(texto):
     """Lo que interesa del informe (o de la salida, si no hay informe): error, inicio (ms, negativo si se recorta),
-    cortes [(s, ms con signo)], velocidad, verificación, avisos."""
-    r = dict(texto=texto, error=None, inicio=None, cortes=[], velocidad="", verif=None, avisos=[])
-    en_avisos = False
+    cortes [(s, ms con signo)], velocidad, verificación, avisos (los de la lista «Avisos:», en palabras sencillas desde
+    la 1.4.26) y detalle (los mismos con sus datos, de «Detalle de los avisos:»)."""
+    r = dict(texto=texto, error=None, inicio=None, cortes=[], velocidad="", verif=None, avisos=[], detalle=[])
+    en_avisos = en_detalle = False
     for linea in texto.splitlines():
+        if linea.startswith("Detalle de los avisos:"):
+            en_detalle = True
+            continue
+        if en_detalle and linea.startswith("    · "):
+            r["detalle"].append(linea[6:])
+            continue
+        en_detalle = False
         if linea.startswith("ERROR"):
             r["error"] = linea
         elif (m := re.match(r"^Inicio: (recortados|añadidos) (\d+) ms", linea)):
@@ -136,6 +144,13 @@ def contiene(texto, donde="texto"):
 
 def no_contiene(texto):
     return lambda r: [f"sale «{texto}»"] if texto in r["texto"] else []
+
+
+def avisa_descolocada(d, tol=0.5):
+    """Que voz contra voz avise de una frase descolocada unos d s (±tol)."""
+    return lambda r: [] if any((m := re.search(r"puede ir descolocado ([+-][\d.]+) s", a)) and abs(float(m[1]) - d)
+                               <= tol for a in r["detalle"]) else \
+        [f"no avisa de una frase descolocada {d:+.1f} s; avisos: {r['detalle']}"]
 
 
 def nada_que_revisar(r):
@@ -222,6 +237,17 @@ def casos(c, tmp):
     def desfase():
         ffmpeg("-i", base, "-map", "0:a:0", "-ac", "2", "-af", "adelay=1500|1500", "-c:a", "flac", t("desfase.mka"))
         return t("desfase.mka"), base
+
+    def descolocada_tal_cual():
+        # (1.4.26; voz contra voz no se hacía con el castellano tal cual, sin montar) lo de desfase con una frase del
+        # locutor (1:42,8-1:46,1) cambiada por el silencio de 8 s antes, como en El increíble Hulk 1x02 (dos frases 8 s
+        # antes y, donde se dicen, el silencio del fundido): 4 s cambiados no mueven la medida y va tal cual
+        ffmpeg("-i", base, "-filter_complex",
+               "[0:a]asplit=5[a][b][c][d][e];[a]atrim=0:94.5,asetpts=N/SR/TB[a1];[b]atrim=102.5:106.5,asetpts=N/SR/TB[b1];"
+               "[c]atrim=98.5:102.5,asetpts=N/SR/TB[c1];[d]atrim=94.5:98.5,asetpts=N/SR/TB[d1];"
+               "[e]atrim=106.5,asetpts=N/SR/TB[e1];[a1][b1][c1][d1][e1]concat=n=5:v=0:a=1,adelay=1500|1500[o]",
+               "-map", "[o]", "-ac", "2", "-c:a", "flac", t("descolocada.mka"))
+        return t("descolocada.mka"), base
 
     def sobra():
         ffmpeg("-i", base, "-filter_complex", "[0:a]atrim=0:60,asetpts=PTS-STARTPTS[a1];[0:a]atrim=58,"
@@ -754,7 +780,10 @@ def casos(c, tmp):
         ("limpiar_sin_cortes", "con la limpieza VHS y sin cortes, el castellano sale limpio, no intacto", limpio_vhs,
          [sin_error, cortes(0), contiene("se limpia el ruido VHS"), no_contiene("intacto, sin recodificar")]),
         ("desfase", "1,5 s tarde en todo el episodio", desfase,
-         [sin_error, inicio(-1500, 10), cortes(0), nada_que_revisar]),
+         [sin_error, inicio(-1500, 10), cortes(0), nada_que_revisar, contiene("Voz contra voz: sin avisos")]),
+        ("descolocada_tal_cual", "una frase 8 s antes (cambiada por el silencio de allí) con el castellano tal cual: "
+         "voz contra voz avisa", descolocada_tal_cual,
+         [sin_error, contiene("intacto, sin recodificar"), inicio(-1500, 10), cortes(0), avisa_descolocada(8.0)]),
         ("sobra_2s", "2 s repetidos en el 1:00: un recorte ahí", sobra,
          [sin_error, inicio(0, 10), un_corte(-2000, 40, 57, 63), nada_que_revisar]),
         # (el corte, justo en el empalme: hasta la 1.4.5 iba en 1:31,33 y se admitía de 1:28 a 1:32; 1 s sonaba dos
@@ -917,6 +946,67 @@ def casos(c, tmp):
     ]
 
 
+def subs_principio(sd, np):
+    """(1.4.26) La primera ventana de un subtítulo no podía buscar un desfase anterior al global (la búsqueda acababa en
+    el principio del vídeo): con 3 s de más al minuto 1 en la otra versión, su primer minuto se llevaba los -3 s del
+    resto. Voz sintética: la de los propios subtítulos, 10 min."""
+    rng, t, iv_ref = np.random.default_rng(7), 1.0, []
+    while t < 595:
+        d = rng.uniform(1.0, 3.0)
+        iv_ref.append((t, t + d))
+        t += d + rng.uniform(0.5, 2.5)
+    iv_ref = np.array(iv_ref)
+    v = np.zeros(600 * sd.FR_VOZ, np.float32)
+    for a, b in iv_ref:
+        v[int(a * sd.FR_VOZ):int(b * sd.FR_VOZ)] = 1
+    ref = dict(v=v, t0=0.0, escala=1.0)
+    iv = iv_ref + np.where(iv_ref[:, :1] >= 60, 3.0, 0.0)     # la otra versión: desde el minuto 1, 3 s más tarde
+    r = sd.medir_subtitulo(iv, {"original": ref})
+    if r is None or r["identidad"]:
+        return [f"no lo reconoce como de otra versión ({'sin medida' if r is None else 'dice que es de este'})"]
+    a, L = sd.tramos_subtitulo(iv, ref, r)
+    err = a * iv[:, 0] + L - iv_ref[:, 0]
+    malos = np.flatnonzero(np.abs(err) > 0.3)
+    return [f"{len(malos)} de {len(iv)} subtítulos a más de 0,3 s de su sitio (el primero, de {iv_ref[malos[0], 0]:.0f} s, "
+            f"a {err[malos[0]]:+.2f} s)"] if len(malos) else []
+
+
+def subs_trozo_desplazado(sd, np):
+    """(1.4.26) Un subtítulo hecho para este vídeo salvo de 8 a 16 min, 0,45 s adelantado (Trailer Park Boys 2x02: 0,4 s
+    de 7:42 a 16:12): se daba por bueno entero y no se tocaba. Lo desplazado vuelve a su sitio (±0,15 s) y lo demás
+    queda exactamente igual. Voz sintética: la de los subtítulos, 22 min."""
+    rng, t, iv_ref = np.random.default_rng(11), 1.0, []
+    while t < 1315:
+        d = rng.uniform(1.0, 3.0)
+        iv_ref.append((t, t + d))
+        t += d + rng.uniform(0.5, 2.5)
+    iv_ref = np.array(iv_ref)
+    v = np.zeros(1320 * sd.FR_VOZ, np.float32)
+    for a, b in iv_ref:
+        v[int(a * sd.FR_VOZ):int(b * sd.FR_VOZ)] = 1
+    refs = {"original": dict(v=v, t0=0.0, escala=1.0)}
+    mover = (iv_ref[:, 0] >= 480) & (iv_ref[:, 0] < 960)
+    iv = iv_ref - np.where(mover, 0.45, 0.0)[:, None]
+    with tempfile.TemporaryDirectory() as d:
+        srt = os.path.join(d, "s.srt")
+        escribir_srt_prueba(srt, [(s, e, f"línea {i}") for i, (s, e) in enumerate(iv)])
+        mapa = dict(pre=0.0, k=0.0, L=[0.0], inicios=[0.0], fines=[1e12], vel=[1, 1])
+        datos, _, informe, _ = sd.preparar_subtitulo(srt, mapa, refs, 0.0, "original", "s.srt", duracion=1320)
+        with open(srt, "wb") as fh:
+            fh.write(datos)
+        sale = leer_srt_prueba(srt)
+    if len(sale) != len(iv_ref):
+        return [f"salen {len(sale)} subtítulos de {len(iv_ref)}"]
+    err = np.array([s for s, _, _ in sale]) - iv_ref[:, 0]
+    fallos = []
+    if np.abs(err[mover]).max() > 0.15:
+        fallos.append(f"lo desplazado sigue a {np.median(err[mover]):+.2f} s (peor {np.abs(err[mover]).max():.2f}); "
+                      f"{informe}")
+    if np.abs(err[~mover]).max() > 0.002:
+        fallos.append(f"lo que estaba bien se ha movido hasta {np.abs(err[~mover]).max():.2f} s")
+    return fallos
+
+
 def pruebas_sueltas(carpeta=CARPETA):
     """Comprobaciones de funciones sueltas del motor, sin fabricar nada: [(nombre, qué, fallos)]; fallos None: no se ha
     probado (necesita un vídeo de la carpeta de pruebas y no hay carpeta)."""
@@ -929,6 +1019,32 @@ def pruebas_sueltas(carpeta=CARPETA):
     n = len(sd.RE_FOTOGRAMA.findall(muestra))
     out.append(("patron_fotogramas", "las líneas de ffmpeg con código de tiempo se leen",
                 [] if n == 2 else [f"lee {n} fotogramas de 2"]))
+    out.append(("subs_principio", "subtítulo de otra versión con 3 s de más al minuto 1: su primer minuto también va "
+                "a su sitio", subs_principio(sd, np)))
+    out.append(("subs_trozo_desplazado", "subtítulo hecho para el vídeo salvo 8 minutos 0,45 s adelantados: esos "
+                "vuelven a su sitio y lo demás no se toca", subs_trozo_desplazado(sd, np)))
+    # (1.4.26) la lista «Avisos:» en palabras sencillas y con los minutos del vídeo final (los «del doblaje» y los de
+    # los cortes, llevados a él con el mapa; los demás ya lo son)
+    mapa = dict(pre=0.0, k=0.0, L=[0.0, 3.0], inicios=[0.0, 60.0], fines=[60.0, 300.0], vel=[1, 1])
+    esperados = [
+        ("1:10.00-1:20.00 del doblaje: bloque en otro orden que en el original (va en 2:00.00); conviene comprobarlo",
+         "1:13-1:23: esta escena iba en otro orden"),
+        ("corte 1:10.00: sin silencio claro, conviene escucharlo", "1:13: hay un corte en el castellano"),
+        ("relleno 1:03.00-1:05.00: 2.0 s con el audio original, conviene escuchar las uniones",
+         "1:03-1:05: al castellano le faltaba este trozo"),
+        ("1:42.80-1:46.10: el castellano habla donde el original calla, y en 1:50.80-1:54.10 el original habla y el "
+         "castellano calla (puede ir descolocado +8.0 s); conviene comprobarlo",
+         "1:42-1:47: una frase en castellano parece estar fuera de su sitio (unos 8,0 s antes"),
+        ("subtítulo s.srt: no estaba hecho para este vídeo (otra versión); se ha convertido, conviene comprobarlo",
+         "Subtítulo s.srt: era de otra versión"),
+        ("algo nuevo en 0:30.25-0:40.75 del doblaje y en 2:05.50", "algo nuevo en 0:30-0:41 y en 2:05"),
+        ("[revisar] unión 1:50.93: el inglés se corta a media frase («I think»)",
+         "1:50: unión con el audio original: el inglés se corta"),
+        ("relleno 1:50.17: la frase del original dice lo mismo; se oye dos veces, conviene escucharlo",
+         "1:50: junto al audio original puede oírse una frase dos veces"),
+    ]
+    fallos = [f"«{a}» -> «{sd.aviso_claro(a, mapa)}»" for a, b in esperados if not sd.aviso_claro(a, mapa).startswith(b)]
+    out.append(("avisos_claros", "los avisos en palabras sencillas, con los minutos del vídeo final", fallos))
     c = sd.ncc_curve(np.ones(100, np.float32), np.ones(50, np.float32))
     out.append(("ncc_corto", "buscar un trozo más largo que la señal no revienta",
                 [] if c is None else ["no devuelve None"]))
@@ -1596,6 +1712,47 @@ def pruebas_sueltas(carpeta=CARPETA):
     out.append(("contraste_con_las_voces", "sin sonido en común, las voces dicen si el doblaje va desfasado de su imagen "
                                            "y desde dónde (cortado en la pausa justa); lo que mide la onda no se toca",
                 fallos))
+    # (1.4.26; versión recortada de Crash Canyon 1x01: las voces solas movían 137 ms un trozo que iba bien, y en Becker
+    # 1x02, 58 ms) lo mismo con el primer minuto 120 ms tarde: con las voces solas no se toca (es lo que se aparta una
+    # voz doblada de la original); si los golpes de los efectos dicen lo mismo, sí
+    fallos = []
+    mal120 = frases(lambda s: s + 0.12 if s < 60 else s) + fondo
+    dbf = lambda: sd.niveles_db(mal120.reshape(-1, 1), sd.AR)
+    solas_ = []
+    try:
+        _, _, mov, _, _ = sd.contrastar_voces(mal120, en, [0.0], [], dur, dbf, solas=solas_)
+        if mov:
+            fallos.append(f"con las voces solas lo mueve "
+                          f"{[(round(a, 1), round(b, 1), round(d * 1000)) for a, b, d, _ in mov]}")
+        elif not solas_:
+            fallos.append("con las voces solas no se anota lo que no se corrige")
+        _, _, mov, _, _ = sd.contrastar_voces(mal120, en, [0.0], [], dur, dbf, golpes=lambda d0, d1, Li: [-0.12] * 5)
+        if len(mov) != 1 or abs(mov[0][2] + 0.12) > 0.03:
+            fallos.append(f"con golpes que dicen lo mismo: "
+                          f"{[(round(a, 1), round(b, 1), round(d * 1000)) for a, b, d, _ in mov]}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("voces_solas", "un desfase pequeño que solo dicen las voces no se corrige; con los golpes de acuerdo, sí",
+                fallos))
+    # (1.4.26) la imagen también confirma al principio y al final del original: con el margen de búsqueda entero
+    # (±0,3 s) se salía y daba «nan» (versión recortada de Xena 6x10: sus 8 primeros segundos, con el audio original)
+    fallos = []
+    rng_i = np.random.default_rng(5)
+    tiempos = np.arange(500) / 25.0
+
+    def unidad(n):
+        v = rng_i.standard_normal((n, 16)).astype(np.float32)
+        return v / np.linalg.norm(v, axis=1, keepdims=True)
+    I_, M_ = unidad(500), unidad(500)
+    R_ = dict(td=tiempos, Id=I_, Md=M_, to=tiempos, Io=I_, Mo=M_)
+    for nombre_i, t0_, t1_, Lg_, finito in (("el principio a desfase 0", 0.0, 8.0, 0.0, True),
+                                            ("el final a desfase 0", 12.0, 20.0, 0.0, True),
+                                            ("en medio, como siempre", 5.0, 10.0, 0.0, True),
+                                            ("el principio 2 s antes del original (no cabe)", 0.0, 8.0, -2.0, False)):
+        v_ = sd.parecido_desfase(R_, t0_, t1_, Lg_)
+        if bool(np.isfinite(v_)) != finito or (finito and v_ < 0.9):
+            fallos.append(f"{nombre_i}: {v_}")
+    out.append(("imagen_en_los_bordes", "la imagen confirma un trozo del principio o del final del original", fallos))
     # las voces con música fuerte (1.4.11, repaso de puntos débiles): habla real (Vaya Semanita) igual en los dos, a la
     # par, con una canción real (la cabecera de Sandokan) al doble de volumen que en el doblaje va 0,4 s más tarde (la
     # música vuelta a poner): la envolvente sigue a la música y la 1.4.10 lo «corregía» -400 ms. No se toca (y se
@@ -2326,18 +2483,63 @@ REALES = [
          # (los bordes, con margen: la vuelta se lleva a la pausa de la voz de antes para no partir una frase, ~9 s
          # antes; la 1.4.16 lo hacía igual)
          excl=[(46.0, 52.0), (124.0, 137.0)], tol_ms=45),
+    # (1.4.26) versión recortada (El traje nuevo del emperador, 29-10-2026: al DVD latino le faltaban 13 escenas en 8,5
+    # min; se juntaron recortes cercanos y el principio iba -1,3 s): a la RAW le faltan escenas cercanas, el doblaje está
+    # entero. Con la imagen (Crash: otra mezcla), las voces solas movían 137 ms un trozo que estaba bien; con Xena, los 8
+    # s del principio no se confirmaban con la imagen (iban en inglés), un resto de un tramo falso pisaba un bloque (13,6
+    # s de castellano con el audio original) y salían «bloques en otro orden» que iban en orden. (El +65 ms del final de
+    # Crash, voces y golpes de acuerdo, es su desfase de origen, aceptado desde la 1.4.17: de ahí los 120 ms del recorte)
+    dict(nombre="recortada_crash", trozo="crash_1x01.mkv", que="versión recortada, con la imagen: a la RAW le faltan 12, 8, "
+         "30 y 8 s cercanos; cada recorte en su sitio y nada más se mueve", dob=[(0, 180)],
+         raw=[(0, 25), (37, 70), (78, 95), (125, 150), (158, 180)],
+         cortes=[(31.0, -12000, 9.0, 120), (74.0, -8000, 7.0, 120), (110.0, -30000, 18.0, 120), (154.0, -8000, 7.0, 120)],
+         excl=[(25.0, 25.0), (58.0, 58.0), (75.0, 75.0), (100.0, 100.0)], tol_ms=45, banda=(-115, 45),
+         no_texto=["bloque en otro orden que en el original"]),
+    dict(nombre="recortada_xena", trozo="xena_6x10.mkv", que="versión recortada: a la RAW le faltan 6 s a los 8 s del "
+         "principio y luego 8, 30 y 6 s: el principio con el castellano y cada recorte en su sitio",
+         dob=[(0, 180)], raw=[(0, 8), (14, 60), (68, 80), (110, 140), (146, 180)],
+         cortes=[(11.0, -6000, 6.0, 80), (64.0, -8000, 7.0, 80), (95.0, -30000, 18.0, 80), (143.0, -6000, 6.0, 80)],
+         excl=[(8.0, 8.0), (54.0, 54.0), (66.0, 66.0), (96.0, 96.0)], tol_ms=10, banda=(-91, 15),
+         no_texto=["bloque en otro orden que en el original"]),
+    # (1.4.26: voz contra voz no se hacía con el castellano estirado; y no había ningún caso de velocidad variable. Sin
+    # los fotogramas fundidos a 29,97 de un VHS como Ninja Sasuke 2, Crash y Buzz con la velocidad así iban por el camino
+    # normal, con tramos e inserciones)
+    dict(nombre="variable_estirada", trozo="buzz_1x09.mkv", que="velocidad variable (VHS a 29,97 con fotogramas "
+         "fundidos: cada 10 s entre la de la RAW y un 3 % más rápido) estirando el castellano: a la par de la RAW, sin "
+         "cortes y voz contra voz sin avisos", dob=[(i * 10, i * 10 + 10) for i in range(18)],
+         vel_dob=[1, 1.01, 1.02, 1.03, 1.02, 1.01] * 3, vf_dob=",framerate=fps=30000/1001", raw=[(0, 180)],
+         opciones=["--medir", "video", "--estirar-variable"], cortes=[], excl=[], tol_ms=45, envolvente=True, bajas=4,
+         texto=["La velocidad del doblaje no es fija", "Voz contra voz: sin avisos"]),
+    # (1.4.26: los subtítulos no tenían ninguna prueba; el .srt del trozo es el del episodio llevado a su vídeo con
+    # --solo-subs, comprobado aparte con el detector de voz: ±0,2 s. TPB no es un final del programa: su castellano
+    # del DVD no sirve de referencia del audio (desde 2:15 sus pocos efectos van 78 ms, dos fotogramas PAL, de los
+    # ingleses), así que el «doblaje» lleva la pista inglesa, con la que se ajustó el .srt)
+    dict(nombre="subs_del_doblaje", trozo="tpb_1x01.mkv", que="Trailer Park Boys 1x01: al doblaje le faltan 3 s y su "
+         ".srt (aparte y como pista del doblaje) sale con los mismos cortes que el audio: cada línea a ±60 ms",
+         dob=[(0, 60), (63, 180)], raw=[(0, 180)], cortes=[(60.0, 3000, 2.0, 80)], excl=[(60.0, 63.0)], tol_ms=45,
+         srt=("doblaje",), srt_dentro=True, srt_tol=(0.06, 0.06), pista_dob=1),
+    dict(nombre="subs_otra_version", trozo="tpb_1x01.mkv", que="Trailer Park Boys 1x01: el .srt de otra versión (PAL, "
+         "un 4,3 % más rápida, y 4 s de más al principio) se convierte: cada línea a ±0,3 s (lo que el programa da por "
+         "sincronizado) y todas igual (±0,1 s)", dob=[(0, 180)], raw=[(0, 180)], cortes=[], excl=[], tol_ms=45,
+         srt=("otra", 960 / 1001, 4.0), srt_tol=(0.3, 0.1), pista_dob=1, texto=["hecho para otra versión"]),
 ]
 
 
-def montar_trozos(entrada, salida, trozos, audios, video_vf, lento=False, trozos_audio=None, retraso=0.0):
+def montar_trozos(entrada, salida, trozos, audios, video_vf, lento=False, trozos_audio=None, retraso=0.0,
+                  velocidades=None):
     """El vídeo y las pistas de audio [(n de 0:a:n, idioma, filtro tras juntar)] de entrada, solo con esos trozos (s),
     seguidos; lento: frenado de 25 a 23,976 (imagen y sonido, con el tono de antes de acelerar); trozos_audio: los del
-    audio, si no son los de la imagen; retraso: s que el audio va tarde de su imagen."""
-    f = [f"[0:v]trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS[v{n}]" for n, (a, b) in enumerate(trozos)]
+    audio, si no son los de la imagen; retraso: s que el audio va tarde de su imagen; velocidades: la de cada trozo
+    (imagen y sonido, con su tono, como un VHS; sin trozos_audio)."""
+    vs = velocidades or [1] * len(trozos)
+    f = [f"[0:v]trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS" + (f",setpts=PTS/{v:.6f}" if v != 1 else "") + f"[v{n}]"
+         for n, ((a, b), v) in enumerate(zip(trozos, vs))]
     ta = trozos_audio or trozos
     for n, (a, b) in enumerate(ta):
         for m, (na, _, _) in enumerate(audios):
-            f.append(f"[0:a:{na}]aresample=async=1:first_pts=0,atrim={a:.3f}:{b:.3f},asetpts=N/SR/TB[a{n}_{m}]")
+            f.append(f"[0:a:{na}]aresample=async=1:first_pts=0,atrim={a:.3f}:{b:.3f},asetpts=N/SR/TB"
+                     + (f",asetrate=48000*{vs[n]:.6f},aresample=48000,asetpts=N/SR/TB" if trozos_audio is None and vs[n] != 1 else "")
+                     + f"[a{n}_{m}]")
     sal = "".join(f"[ac{m}]" for m in range(len(audios)))
     vf = video_vf + (f",setpts=PTS*{PAL:.10f},fps=24000/1001" if lento else "")
     if trozos_audio is None:
@@ -2368,16 +2570,21 @@ def mono_8k(ruta, mapa="0:a:0"):
     return np.frombuffer(r.stdout, np.float32)
 
 
-def coincide_con(salida, referencia, excluir, tol_ms, banda=None, bajas=0):
+def coincide_con(salida, referencia, excluir, tol_ms, banda=None, bajas=0, envolvente=False):
     """Lo que sale (salida) frente a la referencia (mono a 8 kHz, en el tiempo del resultado), en ventanas de 3 s cada
     1,5 s sin lo excluido ni lo que no suena: todas a la par (±tol_ms, o dentro de banda) y parecidas (0,5 o más; como
-    mucho `bajas` que no)."""
+    mucho `bajas` que no). envolvente: se comparan las envolventes (10 ms), no la onda: con el castellano estirado su
+    velocidad sigue una curva suavizada y un 1 % de más en 3 s ya descorrela la onda aunque vaya a la par."""
     import numpy as np
 
     def f(r):
         if not os.path.exists(salida):
             return ["no hay salida"]
         out, ref, AR_ = mono_8k(salida), referencia, 8000
+        if envolvente:
+            env = lambda s: np.convolve(np.abs(s), np.ones(80, np.float32) / 80, mode="same").astype(np.float32)
+            out, ref = env(out), env(ref)
+            out, ref = out - out.mean(), ref - ref.mean()
         W, P, S = 3 * AR_, int(1.5 * AR_), int(0.5 * AR_)
         lo, hi = banda or (-tol_ms, tol_ms)
         malas, bajas_, n = [], 0, 0
@@ -2403,6 +2610,61 @@ def coincide_con(salida, referencia, excluir, tol_ms, banda=None, bajas=0):
     return f
 
 
+def leer_srt_prueba(ruta):
+    """[(inicio, fin en s, texto en una línea)] de un .srt."""
+    t = lambda g: int(g[0]) * 3600 + int(g[1]) * 60 + int(g[2]) + int(g[3]) / 1000
+    texto = open(ruta, encoding="utf-8-sig").read().replace("\r\n", "\n")
+    return [(t(m.groups()[:4]), t(m.groups()[4:8]), " ".join(m[9].split()))
+            for m in re.finditer(r"(\d+):(\d+):(\d+),(\d+) --> (\d+):(\d+):(\d+),(\d+)\n(.*?)(?:\n\n|\Z)", texto, re.S)]
+
+
+def escribir_srt_prueba(ruta, ents):
+    f = lambda x: f"{int(x // 3600):02d}:{int(x % 3600 // 60):02d}:{int(x % 60):02d},{int(round(x * 1000)) % 1000:03d}"
+    with open(ruta, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(f"{i}\n{f(s)} --> {f(e)}\n{x}\n" for i, (s, e, x) in enumerate(ents, 1)))
+
+
+def en_trozos(x, trozos, fin=False):
+    """El instante x del trozo original, en el tiempo de lo montado con esos trozos (seguidos), o None si no está."""
+    antes = 0.0
+    for a, b in trozos:
+        if a <= x < b or (fin and a < x <= b):
+            return antes + x - a
+        antes += b - a
+    return None
+
+
+def subs_coinciden(ruta, esperado, tol, dispersion, excl):
+    """El .srt de ruta frente a lo esperado [(inicio, fin, texto)], emparejados por el texto: cada inicio y fin a ±tol s
+    (sin los que caen a menos de 1 s de lo excluido) y, entre todos, a ±dispersion de su mediana (que ninguno vaya
+    desplazado respecto a los demás); y que estén casi todos (el 90 %)."""
+    import numpy as np
+    if not os.path.exists(ruta):
+        return [f"no sale {os.path.basename(ruta)}"]
+    salida = {}
+    for s, e, x in leer_srt_prueba(ruta):
+        salida.setdefault(x, []).append((s, e))
+    err, faltan = [], 0
+    for s, e, x in esperado:
+        if any(s < b + 1 and e > a - 1 for a, b in excl):
+            continue
+        if x not in salida:
+            faltan += 1
+            continue
+        s2, e2 = min(salida[x], key=lambda v: abs(v[0] - s))
+        err.append((s, s2 - s, e2 - e))
+    if not err:
+        return [f"{os.path.basename(ruta)}: ningún subtítulo emparejado"]
+    d = np.array(err)
+    med = float(np.median(d[:, 1:]))
+    malos = [f"{s:.1f} s: {a * 1000:+.0f}/{b * 1000:+.0f} ms" for s, a, b in err
+             if max(abs(a), abs(b)) > tol or max(abs(a - med), abs(b - med)) > dispersion]
+    return ([f"{os.path.basename(ruta)}: {len(malos)} de {len(err)} subtítulos descolocados (mediana {med * 1000:+.0f} "
+             f"ms): {', '.join(malos[:5])}"] if malos else []) + \
+        ([f"{os.path.basename(ruta)}: faltan {faltan} de {faltan + len(err)}"] if faltan > 0.1 * (faltan + len(err))
+         else [])
+
+
 def casos_reales(c, tmp):
     """Los casos de REALES, con sus trozos de c\\FINALES (si falta uno, el caso falla diciéndolo)."""
     t = lambda nombre: os.path.join(tmp, nombre)
@@ -2418,27 +2680,53 @@ def casos_reales(c, tmp):
                                "pan=stereo|c0=0.6*c0+c1|c1=0.6*c0-c1")] if caso.get("guia") else []
             dob, raw = t(caso["nombre"] + ".mkv"), t(caso["nombre"] + "_raw.mkv")
             # el doblaje, de otra fuente (recortado por los lados, más pequeño y con algo de ruido)
-            montar_trozos(trozo, dob, caso["dob"], [(0, "spa", "anull")] + guia,
-                          "crop=iw*0.95:ih*0.95,scale=512:-2,noise=alls=5:allf=t", trozos_audio=caso.get("audio_dob"),
-                          retraso=caso.get("retraso_dob", 0.0))
+            montar_trozos(trozo, dob, caso["dob"], [(caso.get("pista_dob", 0), "spa", "anull")] + guia,
+                          "crop=iw*0.95:ih*0.95,scale=512:-2,noise=alls=5:allf=t" + caso.get("vf_dob", ""),
+                          trozos_audio=caso.get("audio_dob"),
+                          retraso=caso.get("retraso_dob", 0.0), velocidades=caso.get("vel_dob"))
             montar_trozos(trozo, raw, caso["raw"], [(1, "eng", "anull")], "null", caso.get("raw_lento", False))
-            return dob, raw, caso.get("opciones", [])
+            opciones = list(caso.get("opciones", []))
+            if "srt" in caso:
+                # el .srt del trozo (en su tiempo) llevado al del doblaje («doblaje») o al de otra versión (a·t + b)
+                ents = leer_srt_prueba(os.path.splitext(trozo)[0] + ".srt")
+                if caso["srt"][0] == "doblaje":
+                    ents = [(x0, x1, x) for s, e, x in ents
+                            if (x0 := en_trozos(s, caso["dob"])) is not None and (x1 := en_trozos(e, caso["dob"], True))]
+                else:
+                    a, b = caso["srt"][1:]
+                    ents = [(a * s + b, a * e + b, x) for s, e, x in ents]
+                srt = t(caso["nombre"] + "_entrada.srt")
+                escribir_srt_prueba(srt, ents)
+                if caso.get("srt_dentro"):          # también como pista del doblaje
+                    con = t(caso["nombre"] + "_con_sub.mkv")
+                    ffmpeg("-i", dob, "-i", srt, "-map", "0", "-map", "1", "-c", "copy", "-metadata:s:s:0",
+                           "language=spa", con)
+                    dob = con
+                opciones += ["--subs", srt]
+            return dob, raw, opciones
 
         def referencia(caso=caso):
             import numpy as np
-            ref = mono_8k(os.path.join(c, FINALES, caso["trozo"]), "0:a:0")
+            ref = mono_8k(os.path.join(c, FINALES, caso["trozo"]), f"0:a:{caso.get('pista_dob', 0)}")
             if caso.get("raw_lento"):           # (el resultado va al tiempo de la RAW adaptada al doblaje: el del trozo)
                 return ref
             return np.concatenate([ref[int(a * 8000):int(b * 8000)] for a, b in caso["raw"]])
 
         def comprobar_ref(r, caso=caso, referencia=referencia):
             return coincide_con(t(caso["nombre"] + "_SYNC.mka"), referencia(), caso["excl"], caso["tol_ms"],
-                                caso.get("banda"), caso.get("bajas", 0))(r)
+                                caso.get("banda"), caso.get("bajas", 0), caso.get("envolvente", False))(r)
 
         def cuantos(r, caso=caso):
             n, e = len(r["cortes"]), len(caso["cortes"])
             return [] if e <= n <= e + caso.get("cortes_extra", 0) else [f"{n} cortes {r['cortes']}, se esperaban {e}"]
-        comprobaciones = [sin_error, cuantos, comprobar_ref] + \
+        def comprobar_subs(r, caso=caso):
+            # lo que se espera: el .srt del trozo en el tiempo de la RAW (el del resultado)
+            esperado = [(x0, x1, x) for s, e, x in leer_srt_prueba(os.path.join(c, FINALES, caso["trozo"])[:-4] + ".srt")
+                        if (x0 := en_trozos(s, caso["raw"])) is not None and (x1 := en_trozos(e, caso["raw"], True))]
+            salidas = [t(caso["nombre"] + "_SYNC.srt")] + ([t(caso["nombre"] + "_SYNC_sub1.srt")]
+                                                           if caso.get("srt_dentro") else [])
+            return [x for ruta in salidas for x in subs_coinciden(ruta, esperado, *caso["srt_tol"], caso["excl"])]
+        comprobaciones = [sin_error, cuantos, comprobar_ref] + ([comprobar_subs] if "srt" in caso else []) + \
             [corte_cerca(te, de, tol_ms, tol_s) for te, de, tol_s, tol_ms in caso["cortes"]] + \
             [contiene(x) for x in caso.get("texto", [])] + [no_contiene(x) for x in caso.get("no_texto", [])] + \
             ([inicio(*caso["inicio"])] if "inicio" in caso else [])

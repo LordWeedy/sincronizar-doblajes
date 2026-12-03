@@ -289,11 +289,16 @@ ajustarlo otra vez (los de dentro del doblaje se rehacen solos con el informe).
 ¿PARA QUÉ VERSIÓN ESTÁ HECHO CADA SUBTÍTULO?
 Da igual de dónde venga el subtítulo: el programa compara cuándo hay subtítulo en pantalla con
 cuándo se habla en el doblaje y en el original, y averigua para cuál está hecho:
-- Hecho para el doblaje o para el original: se lleva al resultado exacto, sin tocarlo.
+- Hecho para el doblaje o para el original: se lleva al resultado exacto, sin tocarlo. Desde la
+  1.4.26, si aun así una parte (unos minutos seguidos) va desplazada más de 0,3 s de la voz, esa
+  parte se corrige y se avisa (antes, con que la mayoría encajara, no se tocaba nada).
 - Hecho para otra versión (otra velocidad, otro desfase, otro montaje con trozos de más o de
-  menos): se convierte, con unos 10-15 ms de error medidos en las pruebas, y queda un aviso para
-  que lo compruebes. El informe dice qué ha visto, por ejemplo: "hecho para otra versión; respecto
-  al original, va un 4,17 % más rápida, 2 tramos, desfases de -5,00 a -1,98 s".
+  menos): se convierte y queda un aviso para que lo compruebes. Con un subtítulo fabricado a partir
+  de otro bien hecho, el error es de 10-15 ms; con subtítulos reales queda en una o dos décimas, lo
+  que ellos mismos se adelantan o se retrasan respecto a la voz. El informe dice qué ha visto, por
+  ejemplo: "hecho para otra versión; respecto al original, va un 4,17 % más rápida, 2 tramos,
+  desfases de -5,00 a -1,98 s". Desde la 1.4.26, también cuando el desfase cambia en el primer o el
+  último minuto (otra cabecera, otro final): antes esos se llevaban el desfase del resto.
 - Si no encaja con nada (otro episodio, un subtítulo de solo carteles o forzados, que no siguen la
   voz), no se inventa nada: se trata como del doblaje (o del original, si se llama como él) y queda
   un aviso.
@@ -526,6 +531,12 @@ audio original ("Sin colocar: ..."). Cada bloque en otro orden se coloca entero 
 quitar ni añadir nada, y el informe dice esos cortes como "bloque en otro orden: lo que sigue va en
 ...". Todo esto sale en los avisos para revisar. En los episodios con todo en el mismo orden, el
 montaje da exactamente lo mismo que antes.
+Desde la 1.4.26, con una versión recortada (a la RAW le faltan varias escenas cercanas, como al DVD
+latino de El traje nuevo del emperador): un bloque que va en orden entre los de al lado es lo que
+queda tras un recorte ("Tramo tras un recorte: ...") y no sale para revisar; lo que queda de un tramo
+con un desfase de casualidad que pondría metraje del original que ya ocupa otro tramo mucho más firme
+se quita ("... repetiría metraje; se queda sin tramo"); y la imagen confirma también los trozos del
+principio y del final del original (antes no podía, y lo del principio iba con el audio original).
 Desde la 1.4.10, al final se comparan los golpes de los efectos (disparos, impactos, portazos), que el
 doblaje comparte con el original aunque la mezcla sea otra: en los agudos, cada 2,5 ms ("Contraste con
 los golpes: ..."). Donde el castellano va descolocado se corrige por trozos, con cortes en sus
@@ -569,7 +580,10 @@ Desde la 1.4.11, el contraste con las voces solo corrige si la voz sola lo sosti
 envolvente de la mezcla sigue a la música, y eso no se distingue por el sonido de un doblaje desfasado. Donde
 manda la música, las voces no corrigen ("... la voz sola no lo sostiene ...: no se toca") y deciden los golpes
 y la onda, si miden. Desde la 1.4.17 tampoco corrigen donde los golpes de los efectos miden otra cosa en ese
-mismo trozo ("las voces decían ..., pero los golpes de los efectos dicen ...: no se toca"). Un recorte se mueve
+mismo trozo ("las voces decían ..., pero los golpes de los efectos dicen ...: no se toca"). Desde la 1.4.26,
+con las voces solas (sin golpes que digan lo mismo) solo se corrige desde 0,2 s: menos es lo que una voz doblada
+se aparta de la original aunque el sonido vaya con su imagen ("... pero nada más lo confirma ...: no se toca");
+en finales aprobados movía 58 y 137 ms trozos que estaban bien. Un recorte se mueve
 para que sus bordes caigan en pausas de la voz, pero sin salir de
 donde la medida pone el salto (entre los dos cambios de plano, o a ±2,5 s del salto medido con el audio). Con
 otra mezcla, la velocidad 24 frente a 23,976 también se busca con la envolvente (antes solo las de PAL). Y en
@@ -693,6 +707,10 @@ Al final del informe (y en la GUI) los avisos van en dos grupos:
   - Los demás solo piden escuchar algo que lo normal es que esté bien: un corte sin silencio
     claro, un relleno con el audio original (con Whisper, solo si la comprobación de sus uniones
     encuentra algo).
+Desde la 1.4.26 la lista "Avisos:" va en palabras sencillas y con el minuto del vídeo final (el que
+reproduces; antes muchos iban con el del doblaje de origen), por ejemplo "12:05-12:20: aquí habla el
+original y no se oye castellano; comprueba si falta algo". Los mismos avisos con todos sus datos
+van justo antes, en "Detalle de los avisos:".
 El "desfase residual" de un tramo medido con la imagen solo se avisa a partir de un fotograma y
 10 ms (50 ms a 25 fps): por debajo es el redondeo a fotogramas, no un error.
 Desde la 1.4.24, con faster-whisper instalado, el resultado entero se repasa con su detector de
@@ -707,6 +725,9 @@ no se comprueba.
 Desde la 1.4.25, antes de avisar de una frase descolocada se vuelve a pasar el detector solo en los
 dos trozos que callan: si ahí oye voz, no calla de verdad y no se avisa. Pasado al episodio entero
 a veces pierde una frase (gritos con música), y eso daba avisos falsos.
+Desde la 1.4.26 también se comprueba cuando el castellano va intacto (un solo desfase, sin cortes)
+y cuando va estirado por la velocidad variable (--estirar-variable), y si no hay nada que avisar el
+informe lo dice ("Voz contra voz: sin avisos").
 
 PRUEBAS DEL PROGRAMA (PARA QUIEN LO MODIFIQUE)
 probar_sincronizador.py fabrica casos con la respuesta conocida a partir de vídeos cortos, los

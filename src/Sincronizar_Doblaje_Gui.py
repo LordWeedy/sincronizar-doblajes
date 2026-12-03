@@ -44,7 +44,7 @@ import zlib
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = '1.4.25'
+VERSION = '1.4.26'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 # el icono de las ondas (pedido del usuario, 29-10-2026), en la esquina de la ventana y en la barra de tareas
 ICONO = os.path.join(AQUI, "Sync_Master.ico")
@@ -541,9 +541,17 @@ def leer_informe(lineas):
              mux=None, mux_info=None, mux_error=None, forzados=None, forz_nota=None, forz_vo=None, subs_dob=[],
              pistas_extra=[],
              velocidad=None, audio_doblado=None, reparto=None, pista_ori=None, variable=None, tiempo=None,
-             solo_video=None, referencia_fija=None)
-    en_avisos = False
+             solo_video=None, referencia_fija=None, detalle=[])
+    en_avisos = en_detalle = False
     for linea in lineas:
+        # (1.4.26: los avisos con sus datos, en «Detalle de los avisos:»; la lista «Avisos:» va en palabras sencillas)
+        if linea.startswith("Detalle de los avisos:"):
+            en_detalle = True
+            continue
+        if en_detalle and linea.startswith("    · "):
+            r['detalle'].append(linea[6:])
+            continue
+        en_detalle = False
         if linea.startswith("Señal de análisis: vídeo"):
             r['video'] = True
         elif linea.startswith("Vídeo final verificado: "):      # --solo-video: el MKV es lo único que queda
@@ -630,7 +638,7 @@ def leer_informe(lineas):
         else:
             en_avisos = False
     for c in r['cortes']:
-        c['aviso'] = any(a.startswith(f"corte {c['txt']}") for a in r['avisos'])
+        c['aviso'] = any(a.startswith(f"corte {c['txt']}") for a in r['detalle'] or r['avisos'])
     if r['referencia_fija']:            # con el original fijo, el vídeo no cambia de velocidad
         r['velocidad'] = None
     return r
@@ -1441,13 +1449,11 @@ class App:
                   text="Se emparejan por episodio (6x05 ↔ S06E05 ↔ S06 E05)").pack(side="left", padx=(12, 0))
         como = ttk.Label(titulo, style="Enlace.TLabel", text="ⓘ Cómo funciona", cursor="question_arrow")
         como.pack(side="left", padx=(12, 0))
-        Globo(como, "Todo es automático: el programa averigua cuál es la pista en castellano, si el archivo trae también "
-                    "la versión original y si los dos van a distinta velocidad.\n\nSi no añades subtítulo, se usa el "
-                    ".srt con el mismo nombre que la RAW; sea para la versión que sea (el doblaje, la RAW u "
-                    "otra), el programa averigua para cuál está hecho, corrige sus erratas de tiempos y lo ajusta.\n\n"
-                    "Para solo ajustar un subtítulo a un vídeo ya hecho (un final con su audio), añade el vídeo como "
-                    "RAW y el .srt, sin doblaje: la fila queda en «Solo subtítulos».\n\nClic derecho en una fila "
-                    "para cambiar sus archivos o quitarla.", self._get_palette, ancho=520)
+        Globo(como, "Añade el doblaje (el vídeo o el audio en castellano) y la RAW (el vídeo original): el "
+                    "programa hace el resto solo.\n\nSubtítulos: si hay un .srt con el mismo nombre que la "
+                    "RAW, se usa y se ajusta, sea de la versión que sea.\n\nSolo para ajustar un subtítulo a "
+                    "un vídeo ya terminado: añade el vídeo como RAW y el .srt, sin doblaje.\n\nClic derecho en "
+                    "una fila para cambiarla o quitarla.", self._get_palette, ancho=520)
         ttk.Button(titulo, text="Vaciar lista", style="Fantasma.TButton", command=self._clear_list).pack(side="right")
         ttk.Button(titulo, text="Quitar seleccionados", style="Fantasma.TButton",
                    command=self._remove_selected).pack(side="right", padx=(0, 4))
@@ -1552,10 +1558,8 @@ class App:
         ttk.Label(fila_carpeta, text="Carpeta (vacía: junto a cada doblaje)", style="Muted.TLabel").pack(side="left")
         salida_info = ttk.Label(fila_carpeta, style="Muted.TLabel", text="ⓘ", cursor="question_arrow")
         salida_info.pack(side="left", padx=(6, 0))
-        Globo(salida_info, "Si se deja vacío, se guarda junto a cada audio doblado. Se crean el audio sincronizado "
-                           "(…_[es-ES]_SYNC, con el idioma de «Idioma»), sus subtítulos ajustados (los que traiga el doblaje dentro y el .srt "
-                           "suelto) y un _informe.txt; al muxear, los subtítulos van al vídeo y no se deja copia "
-                           "aparte.", self._get_palette)
+        Globo(salida_info, "Dónde se guarda lo que se crea: el castellano ya sincronizado, sus subtítulos y un "
+                           "informe. Vacío: junto a cada doblaje.", self._get_palette)
         carpeta = ttk.Frame(salida)
         carpeta.grid(row=2, column=0, pady=(3, 8), sticky="ew")
         carpeta.grid_columnconfigure(0, weight=1)
@@ -1567,11 +1571,10 @@ class App:
         entrada_plantilla = ttk.Entry(salida, textvariable=self.plantilla)
         entrada_plantilla.grid(row=4, column=0, pady=(3, 8), sticky="ew")
         for w in (etiqueta_plantilla, entrada_plantilla):
-            Globo(w, "Ej.: Infelices para siempre (1995) {ep} {nombre} [Dual][480p]\n\n{ep} = 1x03, {sxe} = S01E03, "
-                     "{temporada}, {episodio} = 03, {nombre} = nombre del episodio (del título del castellano o, si no "
-                     "tiene, de su nombre de archivo; clic derecho en la fila para corregirlo).\n\nVacío: el .mkv se "
-                     "llama como la RAW y lleva el título del castellano si lo tiene. El archivo de la RAW no se "
-                     "modifica (el resultado es un .mkv nuevo), ni un .mkv que ya exista. Si el audio ya estaba sincronizado, solo se muxea.", self._get_palette,
+            Globo(w, "Cómo se llamará el vídeo final. Por ejemplo: Serie (1995) {ep} {nombre} [Dual][480p]\n\n"
+                     "{ep} = 1x03, {sxe} = S01E03, {temporada}, {episodio} = 03, {nombre} = título del "
+                     "episodio (clic derecho en la fila para corregirlo).\n\nVacío: se llama como la RAW. "
+                     "Nunca se modifica la RAW ni se pisa un vídeo que ya exista.", self._get_palette,
                   ancho=520)
         elecciones = ttk.Frame(salida)
         elecciones.grid(row=5, column=0, pady=(0, 4), sticky="w")
@@ -1582,8 +1585,8 @@ class App:
         combo_f.grid(row=0, column=1, pady=(0, 6), sticky="w")
         combo_f.set(FORMATOS_AUDIO.get(self.formato.get(), FORMATOS_AUDIO["flac"]))
         for w in (etiqueta_formato, combo_f):
-            Globo(w, "Cuando hay que recodificarlo (cortes o rellenos). Si no hay cortes, se pregunta si dejarlo "
-                     "intacto o convertirlo.", self._get_palette)
+            Globo(w, "Formato del castellano cuando hay que rehacerlo (si lleva cortes o rellenos). Si no, se "
+                     "pregunta si dejarlo tal cual.", self._get_palette)
         # los kb/s, según el formato (en FLAC no hay: no pierde nada)
         etiqueta_kbps = ttk.Label(elecciones, text="kb/s del audio", style="Muted.TLabel")
         etiqueta_kbps.grid(row=1, column=0, padx=(0, 8), pady=(0, 6), sticky="w")
@@ -1610,10 +1613,8 @@ class App:
                      lambda e: self.kbps.set("" if combo_k.get() == KBPS_AUTO else combo_k.get()))
         poner_kbps()
         for w in (etiqueta_kbps, combo_k):
-            Globo(w, "Automático: los del castellano si ya iba en ese formato y con los mismos canales; si no, unos "
-                     "altos para sus canales (AAC estéreo 192, AC3 224, Opus 160). Si eliges unos, el castellano sale "
-                     "con ellos aunque no haya cortes (se recodifica). En FLAC no hay: no pierde calidad.",
-                  self._get_palette)
+            Globo(w, "Calidad del castellano. Automático: la misma que traía. Si eliges otra, se rehace con "
+                     "ella. En FLAC no se pierde nada.", self._get_palette)
         etiqueta_canales = ttk.Label(elecciones, text="Canales del audio", style="Muted.TLabel")
         etiqueta_canales.grid(row=2, column=0, padx=(0, 8), pady=(0, 6), sticky="w")
         claves_c = list(CANALES_AUDIO)
@@ -1622,10 +1623,8 @@ class App:
         combo_c.set(CANALES_AUDIO.get(self.canales.get(), CANALES_AUDIO["igual"]))
         combo_c.bind("<<ComboboxSelected>>", lambda e: self.canales.set(claves_c[combo_c.current()]))
         for w in (etiqueta_canales, combo_c):
-            Globo(w, "Como el castellano: los canales que traiga (mono, estéreo, 5.1...). Estéreo 2.0: un mono va "
-                     "igual a los dos lados; un 5.1 se mezcla a estéreo (el central y los traseros a -3 dB, sin el "
-                     "subgrave; si saturase, se baja todo lo justo). Con 2.0 se recodifica aunque no haya cortes.",
-                  self._get_palette)
+            Globo(w, "Como el castellano: los mismos canales que traiga. Estéreo 2.0: lo pasa a estéreo (se "
+                     "rehace el audio).", self._get_palette)
         etiqueta_deco = ttk.Label(elecciones, text="Decodificar el vídeo con", style="Muted.TLabel")
         etiqueta_deco.grid(row=3, column=0, padx=(0, 8), sticky="w")
         nombres = [v[0] for v in sd.DECODIFICADORES.values()]
@@ -1635,60 +1634,45 @@ class App:
         combo.set(sd.DECODIFICADORES.get(self.decodificar.get(), sd.DECODIFICADORES["cpu"])[0])
         combo.bind("<<ComboboxSelected>>", lambda e: self.decodificar.set(claves[combo.current()]))
         for w in (etiqueta_deco, combo):
-            Globo(w, "Solo al medir con los cambios de plano o al leer forzados. Si la GPU falla, se usa la CPU. El "
-                     "informe dice con qué y cuánto ha tardado.", self._get_palette)
+            Globo(w, "Usa la tarjeta gráfica para leer el vídeo más rápido. Si falla, usa el procesador.", self._get_palette)
         self._combos += [combo_f, combo_k, combo_c, combo]
         cb = ttk.Checkbutton(salida, text="Sobrescribir resultados que ya existan", variable=self.sobrescribir)
         cb.grid(row=6, column=0, sticky="w")
-        Globo(cb, "Vuelve a procesar aunque ya exista el audio sincronizado. Un .mkv muxeado que ya exista no se "
-                  "toca: cámbiale el nombre o bórralo antes.", self._get_palette)
+        Globo(cb, "Lo vuelve a hacer aunque ya esté hecho. Un vídeo final que ya exista no se toca: cámbiale "
+                  "el nombre o bórralo antes.", self._get_palette)
 
         sinc = grupo(1, "Sincronización")
         cb = ttk.Checkbutton(sinc, text="Rellenar con la RAW lo que falte (1 s o más)", variable=self.rellenar)
         cb.grid(row=1, column=0, sticky="w")
-        Globo(cb, "Si al doblaje le falta un trozo (una intro, parte de una escena, el final), ese hueco va con el "
-                  "audio de la RAW en vez de en silencio. El informe lista cada relleno para escuchar las uniones.",
-              self._get_palette)
+        Globo(cb, "Si al castellano le falta un trozo, ahí suena el audio original en vez de silencio. El "
+                  "informe dice dónde, para que lo escuches.", self._get_palette)
         cb = ttk.Checkbutton(sinc, text="Sincronizar también las demás pistas dobladas", variable=self.otras_pistas)
         cb.grid(row=2, column=0, sticky="w")
-        Globo(cb, "Por ejemplo latino o catalán, con los mismos cortes. No la versión original, que ya va en la "
-                  "RAW.", self._get_palette)
+        Globo(cb, "Sincroniza también las demás pistas dobladas del doblaje (por ejemplo latino o catalán).", self._get_palette)
         cb = ttk.Checkbutton(sinc, text="VHS: estirar si la velocidad varía", variable=self.estirar_variable)
         cb.grid(row=3, column=0, sticky="w")
-        Globo(cb, "Si la velocidad del doblaje varía (VHS), marcado: el castellano sigue la velocidad de la RAW, "
-                  "sin cortes salvo los saltos de verdad, y el vídeo de la RAW conserva sus fps.\nSin marcar: los "
-                  "fps de la RAW se adaptan a la velocidad media del doblaje (sin recodificar) y lo que varía se "
-                  "corrige con cortes pequeños en el castellano.\nSolo actúa si la velocidad del doblaje varía.",
-              self._get_palette)
+        Globo(cb, "Solo para doblajes de VHS cuya velocidad va cambiando.\nMarcado: el castellano se estira un "
+                  "poco para ir siempre a la par, sin cortes.\nSin marcar: se ajusta con cortes pequeños en el "
+                  "castellano.", self._get_palette)
         cb = ttk.Checkbutton(sinc, text="VHS: limpiar el ruido de la cinta", variable=self.limpiar)
         cb.grid(row=4, column=0, sticky="w")
-        Globo(cb, "Quita del castellano la continua, los cortes de la captura, los chasquidos, el zumbido y el siseo "
-                  "antes de montarlo. Tarda unos minutos y el informe dice cuánto ha bajado el ruido.",
-              self._get_palette)
+        Globo(cb, "Quita el ruido de cinta del castellano (siseo, zumbido, chasquidos). Tarda unos minutos más.", self._get_palette)
         cb = ttk.Checkbutton(sinc, text="Cortes y uniones con Whisper (más lento)", variable=self.cortes_whisper)
         cb.grid(row=5, column=0, sticky="w")
-        Globo(cb, "Lo que sobra del castellano se quita donde acaban las frases según Whisper, no solo donde baja la "
-                  "voz (un respiro dentro de una frase se confundía con su final). Y al acabar, cada unión del "
-                  "resultado se escucha con él: si queda una frase partida o dos pegadas, el informe lo dice con sus "
-                  "palabras.\n\nUnos minutos más por episodio. Hace falta faster-whisper; si no está, se avisa y se "
-                  "hace como siempre.", self._get_palette)
+        Globo(cb, "Más cuidado al cortar: escucha las frases para no partir ninguna y, al acabar, avisa si "
+                  "alguna unión ha quedado mal. Unos minutos más por episodio (necesita faster-whisper).", self._get_palette)
         cb = ttk.Checkbutton(sinc, text="Mantener el vídeo de la RAW fijo", variable=self.mantener_original)
         cb.grid(row=6, column=0, sticky="w")
-        Globo(cb, "Marcado: el vídeo de la RAW y sus pistas se quedan como están (sus fps) y el castellano y sus "
-                  "subtítulos se llevan a su reloj (velocidad y tono juntos, al corregir PAL), en una sola "
-                  "codificación final.\nSin marcar: los fps de la RAW se adaptan al doblaje, como siempre.\n\n"
-                  "Sirve también para reunir doblajes de varios archivos: se procesa el primero sobre la RAW con "
-                  "esto marcado y el .mkv resultante se usa como RAW del segundo.", self._get_palette, ancho=520)
+        Globo(cb, "Marcado: el vídeo original no se toca y es el castellano el que se ajusta a él. Sirve para "
+                  "juntar doblajes de varios archivos: se hace el primero y el vídeo que sale se usa como RAW "
+                  "del segundo.\nSin marcar: si el doblaje va a otra velocidad, se ajusta la velocidad del "
+                  "vídeo, sin perder calidad.", self._get_palette, ancho=520)
 
         mux = grupo(2, "Muxeado")
         cb = ttk.Checkbutton(mux, text="Muxear en la RAW, como primer audio", variable=self.muxear)
         cb.grid(row=1, column=0, sticky="w")
-        Globo(cb, "Crea un .mkv nuevo con el vídeo de la RAW, el castellano como primer audio y predeterminado (con "
-                  "el idioma y el título de al lado) y sus subtítulos.\n\nSi el doblaje va a otra velocidad, en ese "
-                  ".mkv el vídeo de la RAW lleva los fps del doblaje, sin recodificar (solo cambian sus marcas de "
-                  "tiempo), y sus audios se aceleran. Las diferencias de montaje (un fundido más largo en el doblaje) "
-                  "se arreglan cortando el castellano en sus silencios: la imagen no se edita.\n\nEl archivo de la RAW "
-                  "no se modifica.", self._get_palette)
+        Globo(cb, "Crea el vídeo final: la imagen de la RAW, el castellano como audio principal, el resto de "
+                  "audios y los subtítulos. La RAW no se modifica.", self._get_palette)
         pista_mux = ttk.Frame(mux)
         pista_mux.grid(row=2, column=0, pady=(4, 6), sticky="w")
         etiqueta_idioma = ttk.Label(pista_mux, text="Idioma", style="Muted.TLabel")
@@ -1696,31 +1680,23 @@ class App:
         entrada_idioma = ttk.Entry(pista_mux, textvariable=self.mux_idioma, width=7)
         entrada_idioma.pack(side="left", padx=(0, 12))
         for w in (etiqueta_idioma, entrada_idioma):
-            Globo(w, "El idioma del castellano (es-ES; latino, es-419): con él se elige la pista doblada si el "
-                     "archivo trae varias, se etiqueta al muxear y va en el nombre del audio sincronizado "
-                     "(…_[es-ES]_SYNC.mka).", self._get_palette)
+            Globo(w, "El idioma del castellano (es-ES; latino: es-419). Sirve para elegir la pista buena si el "
+                     "doblaje trae varias y para etiquetarla en el vídeo final.", self._get_palette)
         ttk.Label(pista_mux, text="Título", style="Muted.TLabel").pack(side="left", padx=(0, 6))
         ttk.Entry(pista_mux, textvariable=self.mux_titulo, width=12).pack(side="left")
         cb = ttk.Checkbutton(mux, text="Leer los forzados de la imagen (OCR)", variable=self.forzados)
         cb.grid(row=3, column=0, sticky="w")
-        Globo(cb, "Los subtítulos forzados quemados en la imagen del doblaje, leídos con el OCR de Windows. Se guardan en _forzados.srt; al muxear van "
-                  "como subtítulo forzado y predeterminado. No se usa si el doblaje ya trae subtítulos.",
-              self._get_palette)
+        Globo(cb, "Si el doblaje trae textos grabados en la imagen (carteles, frases en otro idioma), los lee "
+                  "y los pone como subtítulos forzados. No se usa si el doblaje ya trae subtítulos.", self._get_palette)
         cb = ttk.Checkbutton(mux, text="Forzados de lo que va en VO (Whisper)", variable=self.forzados_vo)
         cb.grid(row=4, column=0, sticky="w")
-        Globo(cb, "Lo que se rellena con el audio de la RAW (el castellano no lo tiene) se transcribe con Whisper y "
-                  "se traduce al castellano, sin internet (la primera vez se descarga el traductor: unos 470 MB). Van "
-                  "en _forzados.srt, junto a los del OCR si también se leen; al muxear, como subtítulo forzado.\n\n"
-                  "Tarda más o menos lo que duran esos trozos. La traducción es automática y literal (tutea, no "
-                  "adapta): conviene repasarla.\n\nHace falta faster-whisper y sentencepiece (y, solo para "
-                  "preparar el traductor la primera vez, transformers y torch); si falta algo, se avisa.",
-              self._get_palette)
+        Globo(cb, "Donde suena el audio original (porque al castellano le faltaba ese trozo), crea subtítulos "
+                  "en castellano con lo que se dice. La traducción es automática: conviene repasarla. Tarda lo "
+                  "que duran esos trozos; la primera vez descarga el traductor (unos 470 MB).", self._get_palette)
         cb = ttk.Checkbutton(mux, text="Dejar solo el vídeo final", variable=self.solo_video)
         cb.grid(row=5, column=0, sticky="w")
-        Globo(cb, "Al muxear, se comprueba el .mkv nuevo (que tiene vídeo y todas las pistas esperadas) y solo "
-                  "entonces se borran los archivos de trabajo de ese episodio: el audio sincronizado, sus otras "
-                  "pistas, sus subtítulos y el informe. Nunca se borran el doblaje ni la RAW. Si la comprobación "
-                  "falla, se conserva todo.", self._get_palette)
+        Globo(cb, "Al terminar el vídeo final, y solo si está bien, borra los archivos intermedios de ese "
+                  "episodio. El doblaje y la RAW no se borran nunca.", self._get_palette)
         self.plantilla.trace_add("write", lambda *a: self._mostrar_detalle())
         self.muxear.trace_add("write", lambda *a: self._mostrar_detalle())
 
