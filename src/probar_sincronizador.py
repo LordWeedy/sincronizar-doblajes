@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.26'
+VERSION = '1.4.27'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -1753,6 +1753,63 @@ def pruebas_sueltas(carpeta=CARPETA):
         if bool(np.isfinite(v_)) != finito or (finito and v_ < 0.9):
             fallos.append(f"{nombre_i}: {v_}")
     out.append(("imagen_en_los_bordes", "la imagen confirma un trozo del principio o del final del original", fallos))
+    # (1.4.27) un cartel quieto (el aviso del principio de Celebrity Deathmatch, que el castellano lee en voz alta): sin
+    # movimiento que comparar, el parecido se quedaba en la mitad de lo que se parece la imagen y el cartel salía como
+    # «no se parece a nada»: 7 s de castellano cambiados por el audio original. Con la imagen sola, sí; y un cartel que el
+    # original no tiene sigue sin confirmarse
+    fallos = []
+    rng_c = np.random.default_rng(7)
+    t_c = np.arange(500) / 25.0
+    bloques = lambda: np.kron(rng_c.integers(0, 2, (12, 16)) * 150.0 + 50.0, np.ones((4, 4)))
+    cartel, otro_cartel, mezcla = bloques(), bloques(), bloques()
+    movido = [np.kron(rng_c.random((12, 16)) * 200.0 + 25.0, np.ones((4, 4))) for _ in range(300)]
+
+    def video_c(fijo, marca):
+        x = np.empty((500, 48, 64), np.float32)
+        for i in range(500):
+            if i < 200:
+                ruido = (rng_c.random((48, 64)) < 0.05) * rng_c.choice([-1.0, 1.0], (48, 64))
+                x[i] = fijo + ruido
+                x[i][marca] = 255.0
+            else:
+                x[i] = movido[i - 200]
+        return np.clip(x, 0, 255).astype(np.uint8)
+    marca_dob, marca_orig = np.s_[0:8, 48:64], np.s_[0:12, 0:16]
+    original_c = video_c(cartel * 0.4 + mezcla * 0.6, marca_orig)
+    for nombre_c, fijo, debe in (("el mismo cartel, con otra marca de la cadena", cartel, True),
+                                 ("un cartel que el original no tiene", otro_cartel, False)):
+        R_c = sd.rasgos_de(((t_c, video_c(fijo, marca_dob)), (t_c, original_c)))
+        et_c, v_c, _ = sd.etiqueta_plano(R_c, 2.7, 5.4, [0.0, 0.0], 0.0, con_valor=True)
+        if (et_c == 0) != debe:
+            fallos.append(f"{nombre_c}: {'no se confirma' if debe else 'se confirma'} (parecido {v_c:.2f})")
+    out.append(("cartel_quieto", "un cartel quieto se confirma con su imagen; uno que el original no tiene, no", fallos))
+    # (1.4.27) un resto de 2,4 s a otro desfase entre dos tramos que van al mismo (Celebrity Deathmatch 1x01: +41 entre
+    # dos a +79, con dos cambios de plano que encajaban ahí de casualidad): su imagen va con los de al lado y sobra (se
+    # quitaban 38,6 s de castellano para ir allí). Un bloque en otro orden de verdad, con su imagen, se queda
+    fallos = []
+    rng_v = np.random.default_rng(11)
+    to_v, td_v = np.arange(0, 100, 0.08), np.arange(0, 40, 0.08)
+
+    def unidad_v(n):
+        v = rng_v.standard_normal((n, 16)).astype(np.float32)
+        return v / np.linalg.norm(v, axis=1, keepdims=True)
+    Io_v, Mo_v = unidad_v(len(to_v)), unidad_v(len(to_v))
+    ev_v = np.array([2.0, 5.0, 9.0, 13.0, 16.0, 18.5, 19.8, 22.0, 26.0, 31.0, 35.0])
+    ref_v = np.array(sorted([t + 10.0 for t in ev_v if not 18.0 < t < 20.4] + [68.5, 69.8, 90.0]))
+    for nombre_v, desfase_imagen, debe in (("su imagen va con los de al lado", 10.0, True),
+                                           ("un bloque en otro orden, con su imagen", 50.0, False)):
+        j_v = np.round((td_v + np.where((td_v >= 18.0) & (td_v < 20.4), desfase_imagen, 10.0)) / 0.08).astype(int)
+        R_v = dict(td=td_v, Id=Io_v[j_v], Md=Mo_v[j_v], to=to_v, Io=Io_v, Mo=Mo_v)
+        try:
+            _, L_v, quitados_v = sd.sin_idas_y_vueltas([[0.0, 18.0, 10.0], [18.0, 20.4, 50.0], [20.4, 40.0, 10.0]],
+                                                       [10.0, 50.0, 10.0], ev_v, ref_v, 0.0, R_v)
+        except Exception as e:
+            fallos.append(f"{nombre_v}: {type(e).__name__}: {e}")
+            continue
+        if bool(quitados_v) != debe:
+            fallos.append(f"{nombre_v}: {'se queda' if debe else 'se quita'} (desfases {L_v})")
+    out.append(("ida_y_vuelta_con_imagen", "un trozo a otro desfase entre dos iguales sobra si su imagen va con ellos; "
+                                           "un bloque en otro orden con su imagen, no", fallos))
     # las voces con música fuerte (1.4.11, repaso de puntos débiles): habla real (Vaya Semanita) igual en los dos, a la
     # par, con una canción real (la cabecera de Sandokan) al doble de volumen que en el doblaje va 0,4 s más tarde (la
     # música vuelta a poner): la envolvente sigue a la música y la 1.4.10 lo «corregía» -400 ms. No se toca (y se

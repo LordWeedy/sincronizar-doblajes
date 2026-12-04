@@ -537,6 +537,13 @@ queda tras un recorte ("Tramo tras un recorte: ...") y no sale para revisar; lo 
 con un desfase de casualidad que pondría metraje del original que ya ocupa otro tramo mucho más firme
 se quita ("... repetiría metraje; se queda sin tramo"); y la imagen confirma también los trozos del
 principio y del final del original (antes no podía, y lo del principio iba con el audio original).
+Desde la 1.4.27, una imagen quieta (un cartel, un fotograma congelado) se compara solo por lo que se
+ve: el movimiento, que ahí no hay, dejaba el parecido a la mitad, y el cartel del principio de
+Celebrity Deathmatch, que el castellano lee en voz alta, salía como "no se parece" y se cambiaba por
+el audio original. Y un trozo corto a otro desfase que, tras los repasos con la imagen, queda entre
+dos tramos que van al mismo se vuelve a comprobar, también con la imagen: si va con los de al lado,
+va con ellos ("... van con ellos; va con ellos"). Ahí se quitaban 38,6 s de castellano para colocar
+2,4 s que no iban en ese sitio.
 Desde la 1.4.10, al final se comparan los golpes de los efectos (disparos, impactos, portazos), que el
 doblaje comparte con el original aunque la mezcla sea otra: en los agudos, cada 2,5 ms ("Contraste con
 los golpes: ..."). Donde el castellano va descolocado se corrige por trozos, con cortes en sus

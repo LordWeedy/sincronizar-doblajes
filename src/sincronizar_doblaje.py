@@ -54,7 +54,7 @@ from scipy import fft as sp_fft
 import limpiar_vhs
 import forzados_vo
 
-VERSION = '1.4.26'
+VERSION = '1.4.27'
 
 
 def _version_programa():
@@ -3997,11 +3997,24 @@ def poner_recorte(imagen, tramos, k, p):
           f"una emisión en 4:3, por ejemplo); se compara así (la misma imagen se parece {con:.2f}, y entera {sin:.2f})")
 
 
-def rasgos_imagen(x, zona=None):
+# Una imagen quieta (un cartel, un fotograma congelado) no tiene movimiento que comparar: su «movimiento» es el ruido de
+# la compresión, y con la media de imagen y movimiento se quedaba en la mitad de lo que se parece la imagen. El aviso
+# del principio de Celebrity Deathmatch (el mismo cartel en los dos, con la marca de cada cadena: imagen 0,40-0,49) daba
+# 0,25 y salía como «no se parece a nada»: 7 s de castellano leído en voz alta, cambiados por el audio original. Entre
+# dos fotogramas quietos cuenta la imagen sola (rasgos_imagen deja su movimiento a cero; parecido_par)
+QUIETO_CAMBIO = 0.5          # gris (0-255, en 32x24): cambio medio con el fotograma anterior por debajo del cual no se
+                             # mueve (el cartel: 0,1-0,3; planos normales de las series de prueba: mediana 2-19)...
+QUIETO_S = 1.0               # s: ...en la mediana de esto alrededor (no un fotograma repetido de una animación)
+
+
+def rasgos_imagen(x, zona=None, t=None):
     """Para comparar contenidos, de cada fotograma: la imagen y su cambio respecto al anterior, en 32x24 normalizados
-    (media precisión: unos 200 MB por episodio), solo de la zona con imagen (zona_imagen; la de x si no se da)."""
+    (media precisión: unos 200 MB por episodio), solo de la zona con imagen (zona_imagen; la de x si no se da). El
+    cambio de un fotograma quieto (QUIETO_CAMBIO durante QUIETO_S, con contraste), a cero: no hay movimiento que
+    comparar (parecido_par). t: los tiempos de x (para QUIETO_S; si no, 25 fotogramas por segundo)."""
     f, c = zona_imagen(x) if zona is None else zona
     img, mov = np.empty((len(x), 24 * 32), np.float16), np.empty((len(x), 24 * 32), np.float16)
+    cambio, contraste = np.empty(len(x), np.float32), np.empty(len(x), np.float32)
     previo = None
     for i in range(0, len(x), 4000):
         y = np.asarray(x[i:i + 4000, f[0]:f[-1] + 1, c[0]:c[-1] + 1], np.float32)
@@ -4010,16 +4023,37 @@ def rasgos_imagen(x, zona=None):
         previo = y[-1]
         for dst, v in ((img, y), (mov, d)):
             v = v - v.mean(1, keepdims=True)
+            if dst is mov:
+                cambio[i:i + len(v)] = np.sqrt((v * v).mean(1))
+            else:
+                contraste[i:i + len(v)] = np.sqrt((v * v).mean(1))
             dst[i:i + len(v)] = v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-6)
+    if len(x) >= 2:
+        paso = float(np.median(np.diff(t))) if t is not None and len(t) >= 2 else 0.04
+        n = max(3, int(round(QUIETO_S / max(paso, 1e-3))) | 1)
+        quieto = (median_filter(cambio, n, mode="nearest") < QUIETO_CAMBIO) & (contraste >= PIEZA_CONTRASTE)
+        mov[quieto] = 0
     return img, mov
+
+
+def quietos(M):
+    """Los fotogramas quietos de unos cambios de rasgos_imagen (los que tiene a cero)."""
+    return ~np.asarray(M).any(axis=-1)
+
+
+def parecido_par(img, mov, qd, qo):
+    """El parecido de pares de fotogramas, de sus correlaciones de imagen y de movimiento: la media de las dos, o la
+    imagen sola si los dos están quietos (qd, qo: quietos de cada lado, que se combinan como img)."""
+    return np.where(qd & qo, img, (img + mov) / 2)
 
 
 def contenido_deriva(td, xd, to, xo, desfase):
     """Desfase del contenido de la imagen cada segundo: cada VENTANA_IMAGEN s del doblaje (td, xd) frente al original
     (to, xo, en el tiempo con el que se mide), buscado en ±1,5 s de desfase(t) fotograma a fotograma. Parecido: la media
     de las correlaciones de imagen y de movimiento. Devuelve [(t, desfase, el de desfase(t), parecido, margen)]."""
-    Id, Md = rasgos_imagen(xd)
-    Io, Mo = rasgos_imagen(xo, RECORTE_ORIGINAL)
+    Id, Md = rasgos_imagen(xd, t=td)
+    Io, Mo = rasgos_imagen(xo, RECORTE_ORIGINAL, t=to)
+    qd_, qo_ = quietos(Md), quietos(Mo)
     paso = float(np.median(np.diff(to)))
     out = []
     for w0 in np.arange(max(td[0], 0.0), td[-1] - VENTANA_IMAGEN, 1.0):
@@ -4032,10 +4066,11 @@ def contenido_deriva(td, xd, to, xo, desfase):
         if j1 - j0 < 10:
             continue
         f32 = lambda a: np.asarray(a, np.float32)
-        G = f32(Id[i0:i1]) @ f32(Io[j0:j1]).T + f32(Md[i0:i1]) @ f32(Mo[j0:j1]).T
+        G = parecido_par(f32(Id[i0:i1]) @ f32(Io[j0:j1]).T, f32(Md[i0:i1]) @ f32(Mo[j0:j1]).T,
+                         qd_[i0:i1, None], qo_[None, j0:j1])
         j = np.clip(np.searchsorted(to, td[i0:i1, None] + Ls[None, :]), j0 + 1, j1 - 1)
         j = np.where(np.abs(to[j - 1] - (td[i0:i1, None] + Ls)) < np.abs(to[j] - (td[i0:i1, None] + Ls)), j - 1, j)
-        S = G[np.arange(i1 - i0)[:, None], j - j0].mean(0) / 2
+        S = G[np.arange(i1 - i0)[:, None], j - j0].mean(0)
         b = int(np.argmax(S))
         lejos = S[np.abs(Ls - Ls[b]) > 0.25]
         out.append((w0 + VENTANA_IMAGEN / 2, Ls[b], La, S[b], S[b] - (lejos.max() if len(lejos) else 0.0)))
@@ -4305,6 +4340,13 @@ def _medir_video(es_path, en_path, st_es, st_en, p, deco, vel, estirar, miniatur
         segs, L, piezas, zonas_piezas = piezas_por_imagen(segs, L, ev, ref, k, R, p, restos)
         if [sg[:2] for sg in segs] != [sg[:2] for sg in antes]:
             k, L = reajustar(segs)
+        # (lo que tras colocar con la imagen se va a otro desfase y vuelve: sin_idas_y_vueltas, ahora también con ella)
+        segs, L, quitados = sin_idas_y_vueltas(segs, L, ev, ref, k, R)
+        if quitados:
+            k, L = reajustar(segs)
+        for a, b, Lg in quitados:
+            p(f"Repaso: {mmss(a)}-{mmss(b)} del doblaje iba a {Lg:+.2f} s, entre dos tramos que van a otro, y sus cambios "
+              f"de plano o su imagen van con ellos; va con ellos")
         segs, L, zonas_orden = bordes_con_imagen(segs, L, ev, ref, k, R, p)
         zonas_orden = zonas_piezas + zonas_orden
         empalmes = empalmes_con_imagen(segs, L, k, R, p)
@@ -4409,16 +4451,38 @@ def repasar_huecos(segs, L, ev, ref, k, min_s=10.0):
     return segs, L, sorted(tuple(s) for s in nuevos)
 
 
-def sin_idas_y_vueltas(segs, L, ev, ref, k):
+def sin_idas_y_vueltas(segs, L, ev, ref, k, R=None):
     """Un tramo que se va a otro desfase y vuelve al de antes sobra si sus cambios de plano encajan igual de bien con el
     desfase de los de al lado (Kojak 4x10, 33:52 del doblaje: 2 s a -36,5 entre dos a -48,5, con los cambios de plano
-    de un fundido, que encajan con los dos; eran 12 s de original metidos y 12 s de castellano quitados).
+    de un fundido, que encajan con los dos; eran 12 s de original metidos y 12 s de castellano quitados). Con los rasgos
+    de la imagen (R) manda ella si lo deja claro (BLOQUE_SOBRE_AZAR más con uno que con el otro, y BLOQUE_IMAGEN): si va
+    con el de los de al lado, sobra; si va con el suyo, no (lo colocado solo con la imagen no tiene cambios de plano
+    que lo digan). Se repasa también tras colocar con la imagen: los tramos de al lado pueden cambiar (Celebrity
+    Deathmatch 1x01: 2,4 s a +41 que quedaron entre dos a +79 al corregir el resto de su tramo, y su imagen iba con el
+    +79; para ir a +41 se quitaban 38,6 s de castellano y se ponía el original).
     Devuelve (tramos, desfases, [(desde, hasta, desfase) de los quitados])."""
     segs, L, quitados, i = list(segs), list(L), [], 1
     while i < len(segs) - 1:
-        if (abs(L[i - 1] - L[i + 1]) < MIN_SALTO_VIDEO and min(abs(L[i] - L[i - 1]), abs(L[i] - L[i + 1])) >= MIN_SALTO_VIDEO
-                and max(encajan_en_tramo(ev, ref, k, [*segs[i][:2], L[j]])[1] for j in (i - 1, i + 1))
-                >= encajan_en_tramo(ev, ref, k, segs[i])[1]):
+        sobra = False
+        if abs(L[i - 1] - L[i + 1]) < MIN_SALTO_VIDEO and min(abs(L[i] - L[i - 1]), abs(L[i] - L[i + 1])) >= MIN_SALTO_VIDEO:
+            imagen = None
+            if R is not None:
+                a, b = segs[i][:2]
+                vecino = max([x for x in (parecido_desfase(R, a, b, L[j], k) for j in (i - 1, i + 1)) if np.isfinite(x)],
+                             default=float("nan"))
+                suyo = parecido_desfase(R, a, b, L[i], k)
+                if np.isfinite(vecino) and np.isfinite(suyo):
+                    if vecino >= BLOQUE_IMAGEN and vecino >= suyo + BLOQUE_SOBRE_AZAR:
+                        imagen = True
+                    elif suyo >= BLOQUE_IMAGEN and suyo >= vecino + BLOQUE_SOBRE_AZAR:
+                        imagen = False
+            if imagen is not None:
+                sobra = imagen
+            else:
+                suyos = encajan_en_tramo(ev, ref, k, segs[i])[1]
+                sobra = (R is None or suyos > 0) and \
+                    max(encajan_en_tramo(ev, ref, k, [*segs[i][:2], L[j]])[1] for j in (i - 1, i + 1)) >= suyos
+        if sobra:
             quitados.append(tuple(segs[i][:2]) + (L[i],))
             del segs[i], L[i]
         else:
@@ -4470,6 +4534,7 @@ def parecidos_imagen(td, Id, Md, to, Io, Mo, k, grupos):
             continue
         x = td[i0:i1] * (1 + k)
         Di, Dm = f32(Id[i0:i1]), f32(Md[i0:i1])
+        qd_ = quietos(Dm)
         s_, o_ = np.full(len(grupos), np.nan), np.full(len(grupos), np.nan)
         for g, (lo, hi) in enumerate(grupos):
             Ls = np.arange(lo - 0.3, hi + 0.3 + paso / 2, paso)
@@ -4478,11 +4543,12 @@ def parecidos_imagen(td, Id, Md, to, Io, Mo, k, grupos):
                 continue
             j0, j1 = np.searchsorted(to, [x[0] + Ls[0] - paso, x[-1] + Ls[-1] + paso])
             j0, j1 = max(j0 - 1, 0), min(j1 + 1, len(to))
-            G = Di @ f32(Io[j0:j1]).T + Dm @ f32(Mo[j0:j1]).T
+            Mo_ = f32(Mo[j0:j1])
+            G = parecido_par(Di @ f32(Io[j0:j1]).T, Dm @ Mo_.T, qd_[:, None], quietos(Mo_)[None, :])
             y = x[:, None] + Ls[None, :]
             j = np.clip(np.searchsorted(to, y), j0 + 1, j1 - 1)
             j = np.where(np.abs(to[j - 1] - y) < np.abs(to[j] - y), j - 1, j)
-            sg = G[np.arange(i1 - i0)[:, None], j - j0].mean(0) / 2
+            sg = G[np.arange(i1 - i0)[:, None], j - j0].mean(0)
             b = int(np.argmax(sg))
             s_[g], o_[g] = sg[b], Ls[b]
         if np.isfinite(s_).any():
@@ -4892,8 +4958,8 @@ def rasgos_de(imagen):
     miniaturas) de todos los fotogramas de cada uno; zd, zo: su zona con imagen (zona_imagen))."""
     (td, xd), (to, xo) = imagen
     zd, zo = zona_imagen(xd[::2]), RECORTE_ORIGINAL or zona_imagen(xo[::2])
-    Id, Md = rasgos_imagen(xd[::2], zd)
-    Io, Mo = rasgos_imagen(xo[::2], zo)
+    Id, Md = rasgos_imagen(xd[::2], zd, t=td[::2])
+    Io, Mo = rasgos_imagen(xo[::2], zo, t=to[::2])
     return dict(td=np.asarray(td[::2]), Id=Id, Md=Md, to=np.asarray(to[::2]), Io=Io, Mo=Mo, md=(np.asarray(td), xd),
                 mo=(np.asarray(to), xo), zd=zd, zo=zo)
 
@@ -4917,13 +4983,15 @@ def parecido_desfase(R, t0, t1, Lg, k=0.0, busca=0.3, con_desfase=False, minimo=
         return nada
     paso = float(np.median(np.diff(to)))
     Di, Dm = np.asarray(Id[i0:i1], np.float32), np.asarray(Md[i0:i1], np.float32)
+    qd_ = quietos(Dm)
     mejor, donde = -1.0, Lg
     for dL in (np.arange(-busca, busca + paso / 2, paso) if (d0, d1) == (-busca, busca) else
                np.arange(d0, d1 + paso / 2, paso)):
         y = x + Lg + dL
         j = np.clip(np.searchsorted(to, y), 1, len(to) - 1)
         j = np.where(np.abs(to[j - 1] - y) < np.abs(to[j] - y), j - 1, j)
-        s = ((Di * np.asarray(Io[j], np.float32)).sum(1) + (Dm * np.asarray(Mo[j], np.float32)).sum(1)) / 2
+        Mo_ = np.asarray(Mo[j], np.float32)
+        s = parecido_par((Di * np.asarray(Io[j], np.float32)).sum(1), (Dm * Mo_).sum(1), qd_, quietos(Mo_))
         if float(s.mean()) > mejor:
             mejor, donde = float(s.mean()), Lg + float(dL)
     return (mejor, donde) if con_desfase else mejor
@@ -8978,8 +9046,8 @@ def empalme_por_fotogramas(R, lo, hi, La, Lb, k, desde=None, hasta=None):
     if j1 - j0 < 2 * EMPALME_JUNTO:
         return None
     # (cada trozo con el fotograma de antes: el movimiento del primero, frente a él)
-    Id, Md = (np.asarray(z[1:], np.float32) for z in rasgos_imagen(xd[i0 - 1:i1], R["zd"]))
-    Io, Mo = (np.asarray(z[1:], np.float32) for z in rasgos_imagen(xo[j0 - 1:j1], R["zo"]))
+    Id, Md = (np.asarray(z[1:], np.float32) for z in rasgos_imagen(xd[i0 - 1:i1], R["zd"], t=td[i0 - 1:i1]))
+    Io, Mo = (np.asarray(z[1:], np.float32) for z in rasgos_imagen(xo[j0 - 1:j1], R["zo"], t=to[j0 - 1:j1]))
     tt = np.asarray(to[j0:j1], np.float64)
 
     def cerca(y):
@@ -8987,7 +9055,9 @@ def empalme_por_fotogramas(R, lo, hi, La, Lb, k, desde=None, hasta=None):
         return np.where(np.abs(tt[j - 1] - y) < np.abs(tt[j] - y), j - 1, j)
     ja, jb = cerca(ya), cerca(yb)
     ia, ib = (Id * Io[ja]).sum(1), (Id * Io[jb]).sum(1)
-    sa, sb = (ia + (Md * Mo[ja]).sum(1)) / 2, (ib + (Md * Mo[jb]).sum(1)) / 2
+    qd_, qo_ = quietos(Md), quietos(Mo)
+    sa = parecido_par(ia, (Md * Mo[ja]).sum(1), qd_, qo_[ja])
+    sb = parecido_par(ib, (Md * Mo[jb]).sum(1), qd_, qo_[jb])
     # el punto, con la imagen sola: el movimiento del primer fotograma de después es el propio salto, y si es un cambio
     # de plano se parece al del original con el primer desfase, que ahí también cambia de plano (iba un fotograma tarde
     # en Crash Canyon 1x01). Lo claro que es, con los dos y sin ese fotograma
