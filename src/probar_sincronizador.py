@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.28'
+VERSION = '1.4.29'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -22,6 +22,7 @@ COLOR = "Motorratones de Marte.mp4"         # 1:01, 1080p HEVC con datos de colo
 OTRO_DIALOGO = "Vaya Semanita - El Katxi - MARTÍN DE IDIAZABAL (480p, h264, youtube).mp4"     # 5:06, otras voces
 FONDO = [CORTO, "El locomundo de Tex Avery.mp4", COLOR, "Intro motorratones.mp4"]           # 4:08 seguidos
 PAL = 1001 / 960
+CON_OTRO_MONTAJE = {"otro_montaje"}         # los casos en los que el aviso de otro montaje tiene que salir
 
 
 def ffmpeg(*args):
@@ -260,6 +261,33 @@ def casos(c, tmp):
                "asetpts=PTS-STARTPTS[a2];[a1][a2]concat=n=2:v=0:a=1[a]", "-map", "[a]", "-ac", "2", "-c:a", "flac",
                t("falta.mka"))
         return t("falta.mka"), base
+
+    def otro_montaje():
+        # (1.4.29; Sissi 3: DVD-Rip con el castellano frente a un Blu-ray de otro montaje, con planos que duran distinto
+        # en uno y otro, en los dos sentidos) a la RAW le faltan 3 s en seis sitios y al doblaje otros 3 s en otros seis,
+        # entre los de la RAW: el desfase va y vuelve once veces. Como allí, el sonido del doblaje no se parece (aquí,
+        # ruido) y se mide con la imagen (con el mismo sonido, eran «música desplazada» y no saltos). Se avisa
+        def quitando(huecos):
+            b = [0.0] + [x for h in huecos for x in (h, h + 3.0)]
+            return [(b[i], b[i + 1] if i + 1 < len(b) else None) for i in range(0, len(b), 2)]
+
+        def filtro(trozos, audio):
+            f = []
+            for i, (a, b) in enumerate(trozos):
+                hasta = f":{b}" if b is not None else ""
+                f.append(f"[0:v]trim={a}{hasta},setpts=PTS-STARTPTS[v{i}]")
+                if audio:
+                    f.append(f"[0:a]atrim={a}{hasta},asetpts=N/SR/TB[a{i}]")
+            entradas = "".join(f"[v{i}][a{i}]" if audio else f"[v{i}]" for i in range(len(trozos)))
+            return ";".join(f) + f";{entradas}concat=n={len(trozos)}:v=1:a={int(audio)}" + ("[v][a]" if audio else "[v]")
+
+        ffmpeg("-i", base, "-filter_complex", filtro(quitando([10, 44, 78, 112, 146, 180]), True), "-map", "[v]",
+               "-map", "[a]", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-c:a", "flac",
+               t("otro_montaje_raw.mkv"))
+        ffmpeg("-i", base, "-f", "lavfi", "-i", "anoisesrc=d=230:c=pink:r=48000", "-filter_complex",
+               filtro(quitando([27, 61, 95, 129, 163, 197]), False), "-map", "[v]", "-map", "1:a:0", "-c:v", "libx264",
+               "-preset", "ultrafast", "-crf", "23", "-c:a", "aac", "-shortest", t("otro_montaje.mp4"))
+        return t("otro_montaje.mp4"), t("otro_montaje_raw.mkv")
 
     def pal():
         ffmpeg("-i", base, "-map", "0:a:0", "-ac", "2", "-af", f"asetrate={sr}*1001/960,aresample={sr}", "-c:a", "flac",
@@ -792,6 +820,11 @@ def casos(c, tmp):
         # del original, media frase, en silencio: empalme_en)
         ("falta_1s", "le falta 1 s en el 1:30: un relleno ahí, con el corte en el empalme", falta,
          [sin_error, inicio(0, 10), cortes(1), empalme_en(90.0, 1000, 40, 0.15), nada_que_revisar]),
+        ("otro_montaje", "a la RAW le faltan 3 s en seis sitios y al doblaje otros 3 s en otros seis: se sincroniza, "
+                         "pero avisa (el primero) de que el doblaje es de otro montaje", otro_montaje,
+         [sin_error, contiene("Otro montaje: el desfase va y vuelve"), contiene(" de castellano"),
+          lambda r: [] if r["avisos"] and r["avisos"][0].startswith("[revisar] El doblaje parece de otro montaje") else
+          [f"el primer aviso no es el de otro montaje: {r['avisos'][:2]}"]]),
         ("pal", "PAL, el tono subido", pal,
          [sin_error, contiene("4,3 %", "velocidad"), inicio(0, 15), cortes(0), nada_que_revisar]),
         ("pal_tono", "PAL con el tono corregido (se mide con la envolvente)", pal_tono,
@@ -2407,6 +2440,50 @@ def pruebas_sueltas(carpeta=CARPETA):
     except Exception as e:
         fallos.append(f"revienta ({type(e).__name__}: {e})")
     out.append(("parejas", "la ventana empareja por episodio, o a mano, sin perder archivos", fallos))
+    # (1.4.29; Sissi 3, DVD-Rip con el castellano frente a un Blu-ray de otro montaje: el desfase subía y bajaba plano a
+    # plano, salieron 21 min con el audio original y 74 trozos de castellano quitados, y nada lo decía claro) otro_montaje
+    # con mapas fabricados: los del mismo montaje (cortes hacia un lado, saltos de la velocidad variable, metraje de más y
+    # de menos en pocos sitios, Celebrity Deathmatch 1x01) no avisan; los de otro montaje, sí. Y la ventana: lee la línea
+    # del informe, lo pone en el resumen de la fila y, al acabar la tanda, lo enseña en una ventana (una vez)
+    fallos = []
+    try:
+        # (types y gui, importados arriba, en «parejas»)
+        for nombre, L, dur, avisa in (
+                ("el mismo desfase", [1.5], 1320, False),
+                ("cortes de censura, siempre hacia el mismo lado", [0, 3, 3.5, 10, 25, 31], 1320, False),
+                ("velocidad variable: saltos de ~1 s que van y vuelven", [0.9 * (i % 2) for i in range(80)], 2700, False),
+                ("metraje de más y de menos en unos pocos sitios", [0, 30, 0, 5, -10, 0], 1320, False),
+                ("Celebrity Deathmatch 1x01: dos saltos de 79 s", [-0.36, 41.0, 78.45], 1150, False),
+                ("película con 8 idas y vueltas en 100 min", [0, 3] * 5, 6000, False),
+                ("película de otro montaje: 39 idas y vueltas en 105 min",
+                 [16 - 1.5 * i + (4 if i % 2 else 0) for i in range(41)], 6300, True),
+                ("episodio de otro montaje: 10 idas y vueltas en 3,5 min", [0, -3] * 6, 210, True)):
+            r = sd.otro_montaje(L, dur)
+            if bool(r) != avisa:
+                fallos.append(f"{nombre}: {'avisa' if r else 'no avisa'} ({r})")
+        linea =("Otro montaje: el desfase va y vuelve 60 veces (saltos de 2 s o más: 77); van 21 min 30 s con el audio "
+                 "original y se quitan 4 min 52 s de castellano")
+        res = gui.leer_informe([linea, "Avisos: ", "  - [revisar] El doblaje parece de otro montaje de la película"])
+        if res["otro_montaje"] != linea[len("Otro montaje: "):]:
+            fallos.append(f"la ventana no lee la línea: {res['otro_montaje']}")
+        if not gui.resumen_corto(res).startswith("OTRO MONTAJE"):
+            fallos.append(f"el resumen de la fila no lo dice: {gui.resumen_corto(res)}")
+        if gui.leer_informe(["Avisos: ninguno"])["otro_montaje"] is not None:
+            fallos.append("la ventana lo ve en un informe sin la línea")
+        vistas = []
+        a = types.SimpleNamespace(otro_montaje_tanda=[types.SimpleNamespace(
+            etiqueta=lambda: "Manual", doblaje=os.path.join("x", "Pelicula castellano.mkv"), res=res)],
+            _show_warning=lambda titulo, texto: vistas.append((titulo, texto)))
+        gui.App._avisar_otro_montaje(a)
+        gui.App._avisar_otro_montaje(a)         # (la segunda, ya sin nada: ninguna ventana más)
+        if len(vistas) != 1:
+            fallos.append(f"{len(vistas)} ventanas, se esperaba una")
+        elif not all(x in vistas[0][1] for x in ("otro montaje", "Pelicula castellano.mkv", "va y vuelve 60 veces")):
+            fallos.append(f"la ventana no dice lo que tiene que decir: {vistas[0]}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("otro_montaje_aviso", "un doblaje de otro montaje (el desfase va y vuelve muchas veces) se avisa, también "
+                                      "en una ventana; uno del mismo montaje, no", fallos))
     # (1.4.24; El increíble Hulk 1x02: dos frases 8 s antes y, donde se dicen, silencio, sin que nada avisara)
     # voz_contra_voz con las voces fabricadas de un episodio de 120 s: frases cada 6 s, el castellano 0,2-0,3 s más
     # tarde y más largo o más corto (lo normal en un doblaje): nada; una frase 8 s antes: descolocada; una que el
@@ -2891,6 +2968,10 @@ def main():
                 if r.returncode and not res["error"]:
                     res["error"] = f"terminó con código {r.returncode}: {r.stderr.strip()[-300:]}"
                 fallos = [x for comprobar in comprobaciones for x in comprobar(res)]
+                # (1.4.29) el aviso de otro montaje, solo donde lo es: en ningún caso del mismo montaje
+                if nombre not in CON_OTRO_MONTAJE and re.search(r"^Otro montaje: ", res["texto"], re.M):
+                    fallos.append("avisa de otro montaje en un caso del mismo montaje: "
+                                  + re.search(r"^Otro montaje: .*$", res["texto"], re.M)[0])
             except Exception as e:
                 fallos = [f"no se pudo probar: {e}"]
             resultados.append((nombre, que, fallos, time.time() - t0))

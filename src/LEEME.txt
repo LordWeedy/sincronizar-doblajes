@@ -748,6 +748,16 @@ a veces pierde una frase (gritos con música), y eso daba avisos falsos.
 Desde la 1.4.26 también se comprueba cuando el castellano va intacto (un solo desfase, sin cortes)
 y cuando va estirado por la velocidad variable (--estirar-variable), y si no hay nada que avisar el
 informe lo dice ("Voz contra voz: sin avisos").
+Desde la 1.4.29 se avisa si el doblaje es de otro montaje de la película: las mismas escenas, pero
+con planos que duran distinto que en el original, unas veces más y otras menos (por ejemplo, un
+DVD-Rip frente a un Blu-ray de otro telecinado). Entonces el desfase va y vuelve plano a plano y el
+castellano no puede ir a la par en todo el vídeo. Se nota en que el desfase cambia de sentido muchas
+veces (8 o más con saltos de 2 s o más, y al menos 12 por hora): el informe lo dice en "Otro
+montaje: ..." (con el tiempo que va con el audio original y el castellano que se quita) y en el
+primer aviso, y la GUI lo pone en el resumen del episodio y, al acabar la tanda, en una ventana. Se
+guarda igual; lo mejor es buscar un doblaje del mismo montaje que el original. Con el mismo montaje
+(cortes de censura, metraje de más o de menos en unos pocos sitios, la velocidad variable de un VHS)
+el desfase cambia pocas veces o casi siempre hacia el mismo lado, y no se avisa.
 
 PRUEBAS DEL PROGRAMA (PARA QUIEN LO MODIFIQUE)
 probar_sincronizador.py fabrica casos con la respuesta conocida a partir de vídeos cortos, los

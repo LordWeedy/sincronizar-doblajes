@@ -54,7 +54,7 @@ from scipy import fft as sp_fft
 import limpiar_vhs
 import forzados_vo
 
-VERSION = '1.4.28'
+VERSION = '1.4.29'
 
 
 def _version_programa():
@@ -4507,6 +4507,30 @@ def sin_idas_y_vueltas(segs, L, ev, ref, k, R=None):
         else:
             i += 1
     return segs, L, quitados
+
+
+# Doblaje de otro montaje de la película (Sissi 3, 13-12-2026: DVD-Rip con el castellano frente a un Blu-ray de otro
+# telecinado y otro montaje; las mismas escenas, con planos que duran 1-3 s más o menos en una y otra, en los dos
+# sentidos). El desfase sube y baja plano a plano y ningún montaje con cortes en unos pocos sitios lo arregla: salieron
+# 155 tramos, 21 min con el audio original y 74 trozos de castellano quitados, y nada lo decía claro. Con el mismo
+# montaje, el desfase cambia en pocos sitios y casi siempre hacia el mismo lado (censura, metraje de más o de menos); ahí
+# cambiaba de sentido 60 veces con saltos de 2 s o más (Celebrity Deathmatch 1x01, con dos saltos de 79 s: ninguna). Se
+# avisa, también con una ventana en la GUI, pero se guarda igual
+SALTO_MONTAJE = 2.0         # s: los saltos del desfase que cuentan (los de la velocidad variable, de ~1 s, no)
+VUELTAS_MONTAJE = 8         # cambios de sentido de esos saltos para avisar, y al menos...
+VUELTAS_MONTAJE_HORA = 12   # ...estos por hora de doblaje
+
+
+def otro_montaje(L, dur):
+    """Si el desfase de los tramos (L, en orden; dur: s del doblaje) va y vuelve como en un doblaje de otro montaje:
+    (cambios de sentido, saltos de SALTO_MONTAJE o más); si no, None. Con lo medido, antes de decidir dónde se corta:
+    un rodeo que se deja sin cortar para no partir frases (excursiones_con_voz) es igual de otro montaje (con un sonido
+    sin pausas, el caso de las pruebas salía con un solo tramo y seis «rodeos», y no se avisaba)."""
+    saltos = [b - a for a, b in zip(L, L[1:]) if abs(b - a) >= SALTO_MONTAJE]
+    vueltas = sum(1 for a, b in zip(saltos, saltos[1:]) if (a > 0) != (b > 0))
+    if vueltas < max(VUELTAS_MONTAJE, VUELTAS_MONTAJE_HORA * dur / 3600):
+        return None
+    return vueltas, len(saltos)
 
 
 # Comprobación con el contenido de la imagen (medida con los cambios de plano y velocidad fija). Los cambios de plano
@@ -12945,6 +12969,16 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         diag = escribir_diagnostico(out_path, log, L, pts, video)
         raise RuntimeError("la medida no es fiable (" + "; ".join(problemas) + "), así que no se guarda nada. "
                            "¿Son el mismo montaje? Diagnóstico: " + diag)
+    # de otro montaje: se guarda, pero se dice (la GUI lo enseña en una ventana al acabar la tanda) y va el primero
+    montaje = otro_montaje(L_medido, dur_es)
+    if montaje:
+        vueltas, n_saltos = montaje
+        quitado = sum(max(0.0, b - a) for a, b in zip(fines[:-1], inicios[1:]))      # (lo que de verdad se quita)
+        p(f"Otro montaje: el desfase va y vuelve {vueltas} veces (saltos de {SALTO_MONTAJE:.0f} s o más: {n_saltos}); "
+          f"van {duracion(relleno_s)} con el audio original y se quitan {duracion(quitado)} de castellano")
+        avisos.insert(0, "[revisar] El doblaje parece de otro montaje de la película (escenas con planos que duran "
+                         "distinto que en el original): el castellano no puede ir a la par en todo el vídeo; lo mejor es "
+                         "buscar un doblaje del mismo montaje que el original")
     # subtítulos: para qué versión está hecho cada uno, sus erratas y su conversión. Se preparan aquí para que sus
     # avisos salgan con los demás, y se escriben al final, con el audio ya guardado
     subs_pendientes = []

@@ -44,7 +44,7 @@ import zlib
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = '1.4.28'
+VERSION = '1.4.29'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 # el icono de las ondas (pedido del usuario, 29-10-2026), en la esquina de la ventana y en la barra de tareas
 ICONO = os.path.join(AQUI, "Sync_Master.ico")
@@ -541,7 +541,7 @@ def leer_informe(lineas):
              mux=None, mux_info=None, mux_error=None, forzados=None, forz_nota=None, forz_vo=None, subs_dob=[],
              pistas_extra=[],
              velocidad=None, audio_doblado=None, reparto=None, pista_ori=None, variable=None, tiempo=None,
-             solo_video=None, referencia_fija=None, detalle=[])
+             solo_video=None, referencia_fija=None, detalle=[], otro_montaje=None)
     en_avisos = en_detalle = False
     for linea in lineas:
         # (1.4.26: los avisos con sus datos, en «Detalle de los avisos:»; la lista «Avisos:» va en palabras sencillas)
@@ -624,6 +624,8 @@ def leer_informe(lineas):
                 r['tiempo'] = f"{m[1]} en total con el muxeado; el análisis, {r['tiempo']}"
             else:
                 r['tiempo'] = m[1]
+        elif linea.startswith("Otro montaje: "):        # (1.4.29: al acabar la tanda va en una ventana)
+            r['otro_montaje'] = linea[len("Otro montaje: "):]
         elif linea.startswith("Mapa: "):
             try:
                 r['mapa'] = json.loads(linea[6:])
@@ -653,6 +655,8 @@ def resumen_corto(res):
     n = len(res['cortes'])
     # sin mapa no hay análisis en el informe (p. ej. solo se ha muxeado un audio hecho fuera)
     partes = [f"{n} corte{'s' if n != 1 else ''}"] if res['mapa'] or n else []
+    if res.get('otro_montaje'):
+        partes.insert(0, "OTRO MONTAJE")
     if res['subs'] and not res['mapa']:         # solo subtítulos
         partes.append(f"{res['subs'][0]} subtítulos")
     if res.get('verif_cast'):
@@ -1278,6 +1282,7 @@ class App:
         self.actual = None              # (trabajo, n, total) del episodio en curso
         self.en_curso_salidas = []      # salidas del episodio en curso, para borrarlas si se cancela
         self._terminados = 0
+        self.otro_montaje_tanda = []        # los de la tanda con un doblaje de otro montaje (_avisar_otro_montaje)
 
         self._setup_gui()
         self.apply_theme()
@@ -2720,6 +2725,23 @@ class App:
             self.log_text.see(tk.END)
         self.log_text.config(state=tk.DISABLED)
 
+    def _avisar_otro_montaje(self):
+        """Al acabar la tanda, en una ventana, los episodios cuyo doblaje parece de otro montaje (pedido del usuario,
+        13-12-2026: «con una ventana, mejor que en el log, para que se pueda ver bien»; en Sissi 3 salieron 21 min con el
+        audio original y nada lo decía claro). Al final y no a mitad: una ventana abierta pararía la tanda."""
+        lista, self.otro_montaje_tanda = self.otro_montaje_tanda, []
+        if not lista:
+            return
+        filas = "\n".join(f"• {j.etiqueta()} · {os.path.basename(j.doblaje or '')}\n   {j.res['otro_montaje']}"
+                          for j in lista)
+        self._show_warning(
+            "Doblaje de otro montaje",
+            ("Este doblaje parece" if len(lista) == 1 else f"Estos {len(lista)} doblajes parecen") +
+            " de otro montaje de la película: hay escenas con planos que duran distinto que en la RAW, así que el "
+            "castellano no puede ir a la par en todo el vídeo.\n\n" + filas +
+            "\n\nSe ha guardado igualmente, pero conviene revisarlo antes de usarlo. Lo mejor es buscar un doblaje del "
+            "mismo montaje que la RAW.")
+
     def notify_finished(self, message):
         """Avisa al usuario (sonido + ventana emergente) de que el proceso ha terminado."""
         try:
@@ -2792,6 +2814,8 @@ class App:
                     if lineas is not None:
                         j.log = list(lineas)
                     j.res = leer_informe(j.log) if j.log and estado != "Cancelado" else None
+                    if j.res and j.res.get('otro_montaje') and j not in self.otro_montaje_tanda:
+                        self.otro_montaje_tanda.append(j)
                     if salida:
                         j.salida = salida
                     self._terminados += 1
@@ -2811,6 +2835,7 @@ class App:
                     self.start_button.config(state=tk.NORMAL, text="Sincronizar")
                     self.stop_button.config(state=tk.DISABLED)
                     self._mostrar_detalle()
+                    self._avisar_otro_montaje()
                     self.notify_finished(str(payload))
         except queue.Empty:
             pass
@@ -2864,6 +2889,7 @@ class App:
             j.estado = "En cola"
             self._update_row(j)
         self._terminados = 0
+        self.otro_montaje_tanda = []
         self.progress.configure(maximum=len(trabajos), value=0)
         self.start_button.config(state=tk.DISABLED, text="Sincronizando…")
         self.stop_button.config(state=tk.NORMAL)
