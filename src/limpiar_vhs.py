@@ -14,6 +14,8 @@ Todo se mide en el propio audio (nada va fijado para una cinta):
    solo donde dominan (en las pausas), se bajan hasta el siseo de alrededor. Nada de muescas: resuenan tras la voz, y
    la fase del zumbido no aguanta ni 5 s para restar una onda fija.
 5. Siseo: Wiener con SNR a priori dirigida por decisión (Ephraim-Malah), suelo de -12 dB.
+Zumbido y siseo se miden en las pausas de todo el audio y, en cada trozo de 10 min cuyo ruido se aparta de ese, en las
+suyas (el ruido de una cinta cambia a lo largo de una película); las uniones entre trozos van fundidas.
 La misma ganancia va a todos los canales (calculada con la mezcla). Al final se comprueba: ruido en las pausas, tonos,
 cambio por bandas con voz, lo quitado con voz frente a sin ella y tramos de ruido que no bajan.
 Memoria: el ruido se mide en una pasada por todo el audio y luego se limpia por trozos de 10 min, así que no depende
@@ -31,7 +33,7 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy import signal, ndimage, linalg, fft as sfft
 
-VERSION = '1.4.27'
+VERSION = '1.4.28'
 NL = 32768              # espectro para buscar los tonos fijos: 1,35 Hz por banda
 P_AR = 40               # orden del modelo AR de los chasquidos
 BLOQUE_S = 600          # se limpia por trozos de unos 10 min: la memoria no depende de la duración
@@ -40,6 +42,15 @@ SOLAPE_S = 5            # cada trozo se limpia con 5 s más a cada lado, donde s
 REJILLA = 4096          # los trozos empiezan en múltiplos de esto: las tramas (512, 4096) y los bloques del detector de
                         # chasquidos (2048) caen donde caerían limpiando de una vez, y los trozos casan muestra a muestra
 LEER = 1 << 20          # muestras por lectura al recorrer el audio entero
+# El ruido de la cinta cambia a lo largo de una película (Flashpoint, VHS: el zumbido de 48 Hz, de +20 a +26 dB según la
+# zona): con el de todo el audio, donde sonaba más fuerte el Wiener lo tomaba por sonido y lo dejaba (+26,7 -> +24,2 dB).
+# Cada trozo mide el suyo en sus pausas si se aparta del de todo el audio; si no, el de todo el audio, medido con más.
+# En el zumbido, el más fuerte de los dos (combinar_zumbido).
+PERFIL_TROZO_S = 8      # s de pausas que necesita un trozo para medir su ruido
+PERFIL_DISTINTO_DB = 3  # dB que tiene que apartarse su ruido del de todo el audio para usar el suyo
+SUELO_TROZO_MAX_DB = 6  # las pausas de un trozo se buscan con su suelo, como mucho esto por encima del de todo el audio
+                        # (una escena con música suave todo el rato no puede hacer de «ruido»)
+FUNDIDO_TROZOS_S = 1    # s de fundido en la unión de dos trozos (dentro del solape: los dos ya están asentados)
 BANDAS = [(20, 60), (60, 150), (150, 400), (400, 1000), (1000, 3000), (3000, 6000), (6000, 10000), (10000, 15000)]
 
 
@@ -96,12 +107,19 @@ def medir_entrada(x, fs):
     return (suma / len(x)).astype(np.float32), np.concatenate(db), fr
 
 
-def tramos_ruido(db, fr):
-    """Tramos de >= 0,4 s a menos de 3 dB del suelo (db: nivel cada 100 ms): ahí solo suena el ruido."""
+def suelo_de(db):
+    """Nivel del suelo (db: nivel cada 100 ms): lo más bajo que suena, sin los tramos a cero."""
+    vivo = db > -90
+    return float(np.percentile(db[vivo], 2)) if vivo.any() else None
+
+
+def tramos_ruido(db, fr, suelo=None):
+    """Tramos de >= 0,4 s a menos de 3 dB del suelo (db: nivel cada 100 ms): ahí solo suena el ruido. Sin suelo, el
+    de db."""
     vivo = db > -90
     if not vivo.any():
         return []
-    suelo = np.percentile(db[vivo], 2)
+    suelo = suelo_de(db) if suelo is None else suelo
     lab, _ = ndimage.label(vivo & (db <= suelo + 3))
     return [(s[0].start * fr, s[0].stop * fr) for s in ndimage.find_objects(lab) if s[0].stop - s[0].start >= 4]
 
@@ -181,6 +199,44 @@ def lineas_estables(fq, P, Pa, Pb):
     pk, _ = signal.find_peaks(ex, height=6, distance=3)
     pk = pk[(fq[pk] >= 15) & (fq[pk] < tope_util(fq, P) * 0.98)]
     return [(0, fq[i], ex[i]) for i in pk if ea[i] >= 4 and eb[i] >= 4]
+
+
+def tonos_fijos(x, tramos, fs):
+    """Zumbido y tonos fijos en la mezcla original de los tramos de ruido: (f0, armónicos, otros tonos, fq, espectro,
+    mezclas de los tramos)."""
+    m_t = [mezcla(np.asarray(x[a:b])) for a, b in tramos]
+    fq, P = espectro(m_t, NL, fs)
+    f0, arm = buscar_zumbido(fq, P)
+    mitad = int(np.searchsorted(np.cumsum([b - a for a, b in tramos]), sum(b - a for a, b in tramos) / 2)) + 1
+    _, Pa = espectro(m_t[:mitad], NL, fs)
+    _, Pb = espectro(m_t[mitad:], NL, fs)
+    otras = [r for r in lineas_estables(fq, P, Pa, Pb) if all(abs(r[1] - f) > 2 for _, f, _ in arm)] \
+        if Pa is not None and Pb is not None else []
+    return f0, arm, otras, fq, P, m_t
+
+
+def diferencia_ruido(fq, P, P0, lineas):
+    """dB que se aparta el ruido de un trozo (espectro P) del de todo el audio (P0): en el siseo, la mediana por bandas
+    anchas (las líneas no la mueven); en el zumbido, su potencia total (la de todas sus líneas: la mandan las fuertes,
+    y un pico casual de las débiles apenas la mueve)."""
+    d = P - P0
+    siseo = max(abs(float(np.median(d[(fq >= lo) & (fq < hi)]))) for lo, hi in BANDAS)
+    df = fq[1] - fq[0]
+    idx = sorted({int(round(f / df)) for _, f, _ in lineas})
+    if not idx:
+        return siseo
+    pot = lambda Q: 10 * np.log10(sum(10 ** (Q[i - 1:i + 2].max() / 10) for i in idx))
+    return max(siseo, abs(pot(P) - pot(P0)))
+
+
+def combinar_zumbido(zk, zg):
+    """El zumbido de un trozo con el de todo el audio: en cada banda, el más fuerte de los dos y la bajada más honda.
+    El zumbido nunca es sonido, y quedarse corto lo deja pasar donde suena algo más que en las pausas medidas
+    (Flashpoint, minutos 70-80, los de las pausas más bajas: con solo el suyo, 14 dB más zumbido que con el de todo el
+    audio); la bajada sigue sin pasar del siseo de alrededor."""
+    if zk is None or zg is None:
+        return zk or zg
+    return np.maximum(zk[0], zg[0]), np.minimum(zk[1], zg[1]), zk[2] | zg[2]
 
 
 def perfil(trozos, n, h):
@@ -536,14 +592,7 @@ def limpiar(x, fs, reduccion=12.0, z_chasquido=12.0, p=print, chasquidos=None, l
           + (", ..." if len(hs) > 10 else ""))
 
     # zumbido y tonos fijos: en la mezcla original de los tramos de ruido
-    m_tr = [mezcla(np.asarray(x[a:b])) for a, b in tr]
-    fq, P0 = espectro(m_tr, NL, fs)
-    f0, arm = buscar_zumbido(fq, P0)
-    mitad = int(np.searchsorted(np.cumsum([b - a for a, b in tr]), seg_ruido * fs / 2)) + 1
-    _, Pa = espectro(m_tr[:mitad], NL, fs)
-    _, Pb = espectro(m_tr[mitad:], NL, fs)
-    otras = [r for r in lineas_estables(fq, P0, Pa, Pb) if all(abs(r[1] - f) > 2 for _, f, _ in arm)] \
-        if Pa is not None and Pb is not None else []
+    f0, arm, otras, fq, P0, m_tr = tonos_fijos(x, tr, fs)
     if f0:
         p(f"  zumbido: fundamental {f0:.3f} Hz, {len(arm)} armónicos: " + ", ".join(f"{f:.0f}" for _, f, _ in arm))
     if otras:
@@ -553,6 +602,10 @@ def limpiar(x, fs, reduccion=12.0, z_chasquido=12.0, p=print, chasquidos=None, l
         p("  sin zumbido ni tonos fijos")
     zumbido, lam_s = perfiles(x, dc, hs, ruido, tr, fs, arm)
     gmin_s = 10 ** (-reduccion / 20)
+    suelo_g = suelo_de(db0)
+    propios, difs = 0, []
+    F = min(int(FUNDIDO_TROZOS_S * fs), S) if n_trozos > 1 else 0
+    cola = None
 
     # por trozos: de cada uno se guarda su parte [a, b); los tramos de 100 ms que empiezan en ella, para comprobarlo
     out = lienzo((N, ch)) if lienzo else np.empty((N, ch), np.float32)
@@ -600,11 +653,33 @@ def limpiar(x, fs, reduccion=12.0, z_chasquido=12.0, p=print, chasquidos=None, l
             del hecho
         paso_alto(seg, fs)
         m_rep = mezcla(seg)                 # referencia para «lo quitado» por zumbido y siseo
-        if zumbido:
-            seg = wiener_dd(seg, 16384, 4096, zumbido[0], zumbido[1], 0.9, zumbido[2])
-        y = wiener_dd(seg, 2048, 512, lam_s, gmin_s, 0.98)
+        # el zumbido y el siseo de este trozo, si son otros: medidos en sus pausas, buscadas con su propio suelo (si no,
+        # donde la cinta suena más fuerte no se encuentran pausas y se limpia con el ruido de otra zona)
+        zum_t, lam_t = zumbido, lam_s
+        if n_trozos > 1:
+            g0, g1 = a // fr, min(nf, b // fr)
+            sk = suelo_de(db0[g0:g1])
+            if sk is not None:
+                sk = min(max(sk, suelo_g), suelo_g + SUELO_TROZO_MAX_DB)
+                tr_k = [(ra + g0 * fr, rb + g0 * fr) for ra, rb in tramos_ruido(db0[g0:g1], fr, sk)]
+                if sum(rb - ra for ra, rb in tr_k) >= PERFIL_TROZO_S * fs and any(rb - ra >= NL for ra, rb in tr_k):
+                    _, arm_k, otras_k, _, P_k, _ = tonos_fijos(x, tr_k, fs)
+                    arm_k = sorted(arm_k + otras_k, key=lambda r: r[1])
+                    difs.append(diferencia_ruido(fq, P_k, P0, arm_k + arm))
+                    if difs[-1] >= PERFIL_DISTINTO_DB:      # el mismo ruido: mejor el de todo el audio (más pausas)
+                        zum_k, lam_t = perfiles(x, dc, hs, ruido, tr_k, fs, arm_k)
+                        zum_t = combinar_zumbido(zum_k, zumbido)
+                        propios += 1
+        if zum_t:
+            seg = wiener_dd(seg, 16384, 4096, zum_t[0], zum_t[1], 0.9, zum_t[2])
+        y = wiener_dd(seg, 2048, 512, lam_t, gmin_s, 0.98)
         del seg
         out[a:b] = y[lo:hi]
+        if F and cola is not None:          # la unión con el trozo anterior, fundida (pueden ir con otro perfil)
+            fm = min(len(cola), b - a)      # (el último trozo puede ser más corto que el fundido)
+            r = np.linspace(0, 1, len(cola), dtype=np.float32)[:fm, None]
+            out[a:a + fm] = cola[:fm] * (1 - r) + y[lo:lo + fm] * r
+        cola = np.array(y[hi:hi + F]) if F and b < N else None
         my = mezcla(y)
         sl = slice(f0_ * fr - c0, f1_ * fr - c0)
         db1[f0_:f1_] = niveles(my[sl], fs)[0]
@@ -616,6 +691,9 @@ def limpiar(x, fs, reduccion=12.0, z_chasquido=12.0, p=print, chasquidos=None, l
                 buf[g0 - ra:g1 - ra] = my[g0 - c0:g1 - c0]
         pico = max(pico, float(np.abs(y[lo:hi]).max()))
         del y, my, m_rep
+    if difs:
+        p(f"  zumbido y siseo medidos aparte en {propios} de {n_trozos} trozos (su ruido se apartaba "
+          f"{PERFIL_DISTINTO_DB} dB o más del de todo el audio; diferencias: " + ", ".join(f"{d:.1f}" for d in difs) + " dB)")
 
     if z_chasquido:
         d = rep['descartes']

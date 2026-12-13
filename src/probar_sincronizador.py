@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.27'
+VERSION = '1.4.28'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -1223,6 +1223,32 @@ def pruebas_sueltas(carpeta=CARPETA):
         sd.np.__version__, sys.argv = antes_v, antes_argv
     out.append(("numpy_viejo", "con numpy 1 se dice por qué falla y cómo actualizarlo, y el motor no empieza (con el 2, "
                                "nada)", fallos))
+    # (1.4.28) scipy 1.15.1 (el Python del sistema del usuario, 12-12-2026): su filtro de mediana daba un resultado
+    # distinto en cada llamada, y en float32 ni siquiera la mediana. Con el scipy de este Python, nada; con un filtro que
+    # no da la mediana, se dice por qué y cómo actualizarlo, y el motor no empieza
+    fallos = []
+    if sd.scipy_mediana_rota():
+        fallos.append(f"el scipy de este Python tiene el fallo: {sd.scipy_mediana_rota()}")
+    antes_f, antes_argv, salida = sd.median_filter, sys.argv, io.StringIO()
+    try:
+        sd.median_filter = lambda v, size=None, mode=None: np.array(v)     # no da la mediana
+        aviso = sd.scipy_mediana_rota("C:/Python/python.exe") or ""
+        fallos += [f"el aviso no dice «{x}»: {aviso!r}" for x in ("filtro de mediana",
+                                                                 '"C:/Python/python.exe" -m pip install --upgrade scipy')
+                   if x not in aviso]
+        sys.argv = ["sincronizar_doblaje.py", "no_existe_es.mkv", "no_existe_raw.mkv"]
+        with contextlib.redirect_stdout(salida):
+            sd.main()
+        fallos.append("con el filtro roto el motor empieza")
+    except SystemExit as e:
+        if e.code != 1 or not salida.getvalue().startswith("ERROR: scipy"):
+            fallos.append(f"con el filtro roto sale con {e.code} y dice {salida.getvalue()[:200]!r}")
+    except Exception as e:
+        fallos.append(f"con el filtro roto el motor empieza y revienta después ({e})")
+    finally:
+        sd.median_filter, sys.argv = antes_f, antes_argv
+    out.append(("scipy_mediana", "con un scipy cuyo filtro de mediana falla se dice cómo actualizarlo y el motor no "
+                                 "empieza (con uno bueno, nada)", fallos))
     # (1.4.22; El increíble Hulk 1x02, dos episodios unidos: el original empieza con 1 s de silencio digital y ahí sonaba
     # el final del resumen del doblaje) donde el original empieza o acaba en silencio digital, lo que el doblaje tenga
     # ahí no va si lo separa del episodio una pausa; sin pausa (una frase que sigue), sí. Montado de verdad (montar), con
@@ -1468,6 +1494,39 @@ def pruebas_sueltas(carpeta=CARPETA):
     if y.shape[1] != 6 or not any("más de 2 canales" in a for a in av):
         fallos.append(f"un 5.1 no da su aviso: {av}")
     out.append(("limpieza_por_trozos", "la limpieza del ruido de la cinta por trozos casa con la de una vez", fallos))
+    # (1.4.28; Flashpoint, VHS: el zumbido de 48 Hz iba de +20 a +26 dB según la zona y, medido en toda la película,
+    # donde sonaba más fuerte el Wiener lo tomaba por sonido y lo dejaba: +26,7 -> +24,2 dB) el ruido de la cinta cambia
+    # a mitad del audio (más zumbido y algo más de siseo en la 1.ª mitad): la mitad fuerte también se limpia, la floja
+    # igual que antes, el tono no cambia y la unión de los trozos no salta más que el propio audio
+    fallos, informe = [], []
+    rng = np.random.default_rng(5)
+    t = np.arange(120 * fs) / fs
+    suena = np.sin(2 * np.pi * 0.25 * t) > -0.3
+    tono = 0.3 * np.sin(2 * np.pi * 180 * t + 2 * np.sin(2 * np.pi * 3 * t)) * uniform_filter1d(suena * 1.0,
+                                                                                                int(0.03 * fs))
+    fuerte = t < 60
+    x = (tono[:, None] + rng.standard_normal((len(t), 2)) * np.where(fuerte, 0.005, 0.004)[:, None]
+         + (np.where(fuerte, 0.008, 0.003) * np.sin(2 * np.pi * 50 * t))[:, None]).astype(np.float32)
+    y = np.array(lv.limpiar(x, fs, p=informe.append, bloque_s=30)[0])
+    pausa = (uniform_filter1d(suena * 1.0, int(0.4 * fs)) == 0) & (t > 1)
+    a50 = lambda s, sel: 2 * abs(np.mean(s[sel].mean(1) * np.exp(-2j * np.pi * 50 * t[sel])))   # zumbido (lock-in)
+    for mitad, sel, z_min in (("fuerte", pausa & fuerte, 20), ("floja", pausa & ~fuerte, 20)):
+        zb = 20 * np.log10(a50(x, sel) / a50(y, sel))
+        sb = 10 * np.log10(np.var(x[sel]) / np.var(y[sel]))
+        if zb < z_min or sb < 10:
+            fallos.append(f"mitad {mitad}: el zumbido baja {zb:.1f} dB y el siseo {sb:.1f} dB (al menos {z_min} y 10)")
+    con = uniform_filter1d(suena * 1.0, int(0.4 * fs)) == 1
+    cambio = 10 * np.log10(np.mean(y[con] ** 2) / np.mean(x[con] ** 2))
+    if abs(cambio) > 0.2:
+        fallos.append(f"el tono cambia {cambio:+.2f} dB")
+    u = int(round(30 * fs / lv.REJILLA)) * lv.REJILLA * 2
+    sy, sx = (20 * np.log10(np.abs(np.diff(s[u - 2000:u + 2000, 0])).max()) for s in (y, x))
+    if sy > sx + 1:
+        fallos.append(f"la unión de los trozos salta a {sy:.1f} dBFS (el audio, {sx:.1f})")
+    if not any("aparte en 2 de 4" in s for s in informe):
+        fallos.append(f"el informe no dice que la mitad fuerte se midió aparte: {[s for s in informe if 'aparte' in s]}")
+    out.append(("limpieza_ruido_que_cambia", "si el ruido de la cinta cambia a mitad del audio, cada zona se limpia con "
+                                             "el suyo", fallos))
     # canales y kb/s del audio de salida (1.4.3, lo pidió un compañero del usuario): un mono pasa a 2.0 igual en los dos
     # lados; un 5.1, con cada canal donde toca (los delanteros enteros, el central y los de los lados a -3 dB, sin el
     # subgrave) y sin saturar; «igual» no toca los canales; los kb/s pedidos van a los admitidos; y sin cortes se

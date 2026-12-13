@@ -25,6 +25,9 @@ CÓMO ABRIRLO
      (el 1), la ventana lo dice al abrir con la orden para actualizarlo, y el análisis no empieza:
      con numpy 1, en episodios y películas de más de unos 5 minutos podía fallar al final y
      perderse la tanda entera. Lo mismo al lanzar sincronizar_doblaje.py a mano.
+   - Desde la 1.4.28, igual con un scipy cuyo filtro de mediana falla (el 1.15.1 daba un resultado
+     distinto cada vez, y a veces equivocado; el programa lo usa al leer la imagen y al limpiar el
+     ruido de la cinta): se comprueba al abrir, con la orden para actualizarlo.
    - En la cabecera, las dependencias van plegadas en una línea ("✔ Todo lo necesario está
      instalado"); "Mostrar" despliega el detalle. Si falta algo, se despliega solo, con el botón
      "Descargar lo que falta".
@@ -247,7 +250,17 @@ cambió (menos de 0,3 dB entre 60 Hz y 10 kHz). El informe dice todo esto y avis
 se ven, los cortes caen en pausas de verdad.
 Tarda unos minutos más (unos 3 por cada 20 min de audio, con un i5 de 4 núcleos) y vale igual para
 una película: el ruido se mide en todo el audio y luego se limpia por trozos de 10 minutos, así que
-la memoria no depende de la duración (con un archivo grande, el audio va en disco). Con más de 2
+la memoria no depende de la duración (con un archivo grande, el audio va en disco).
+Desde la 1.4.28, cada trozo de 10 minutos mide también su propio ruido en sus pausas, y si se aparta
+3 dB o más del de todo el audio, se limpia con el suyo ("zumbido y siseo medidos aparte en ..."):
+el ruido de una cinta cambia a lo largo de una película. En un VHS de 94 min el zumbido iba de +20 a
++26 dB según la zona y, medido en toda la película, donde sonaba más fuerte se tomaba por sonido y
+apenas bajaba (de +26,7 a +24,2 dB en un trozo). Ahora el zumbido de 48 Hz queda entre 2,5 y 15 dB más
+bajo en 8 de cada 9 tramos de 10 min (igual en el otro) y las pausas, hasta 4 dB más limpias; la voz
+no cambia. En el zumbido se usa el más fuerte de los dos (el del trozo y el de todo el audio): nunca es
+sonido, y quedarse corto lo deja pasar. Las pausas de cada trozo se buscan con su propio nivel (como
+mucho 6 dB por encima del de todo el audio: una escena con música suave todo el rato no hace de ruido)
+y las uniones entre trozos van fundidas. Con más de 2
 canales (5.1) no se limpia (lo avisa). Solo se limpia la pista que se sincroniza, no las demás pistas
 dobladas del archivo. La casilla no se recuerda: empieza desmarcada.
 También se puede usar suelto, sin sincronizar:

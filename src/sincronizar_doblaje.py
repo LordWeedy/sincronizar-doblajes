@@ -54,7 +54,7 @@ from scipy import fft as sp_fft
 import limpiar_vhs
 import forzados_vo
 
-VERSION = '1.4.27'
+VERSION = '1.4.28'
 
 
 def _version_programa():
@@ -100,6 +100,25 @@ def numpy_viejo(version=None, python=None):
             "en episodios y películas de más de unos 5 minutos el análisis puede fallar al final y perderse la tanda "
             "entera. Para actualizarlo (junto con scipy, que tiene que ir con él), en una consola:\n"
             f"  \"{python or sys.executable}\" -m pip install --upgrade numpy scipy")
+
+
+def scipy_mediana_rota(python=None):
+    """Si el filtro de mediana de este scipy falla, el aviso (por qué y cómo actualizarlo); si no, None. SciPy 1.15.1
+    (12-12-2026, el Python del sistema del usuario) daba un resultado distinto en cada llamada, y en float32 ni siquiera
+    la mediana: el programa la usa al leer la imagen y al limpiar el ruido de la cinta. Se comprueba el resultado, no la
+    versión: un vector fijo, varias veces, frente a la mediana exacta (unos 20 ms)."""
+    rng = np.random.default_rng(0)
+    for tipo in (np.float32, np.float64):
+        v = rng.standard_normal(16385).astype(tipo)
+        exacta = np.median(np.lib.stride_tricks.sliding_window_view(np.pad(v, 20, mode="edge"), 41), axis=1)
+        for _ in range(8):
+            if not np.allclose(median_filter(v, size=41, mode="nearest"), exacta, rtol=0, atol=1e-6):
+                import scipy
+                return (f"scipy {scipy.__version__} tiene un fallo en el filtro de mediana: da un resultado distinto "
+                        "cada vez, y a veces equivocado. El programa lo usa al leer la imagen y al limpiar el ruido de "
+                        "la cinta, así que los resultados no serían fiables. Para actualizarlo, en una consola:\n"
+                        f"  \"{python or sys.executable}\" -m pip install --upgrade scipy")
+    return None
 
 
 def linea_version(que="hecho"):
@@ -13932,7 +13951,7 @@ def main():
                     help="conservar el vídeo y las pistas del original (sus fps) y llevar el doblaje y sus subtítulos "
                          "a su reloj, en vez de adaptar el original al doblaje")
     args = ap.parse_args()
-    viejo = numpy_viejo()               # (antes de nada: con él, la tanda se perdería al final)
+    viejo = numpy_viejo() or scipy_mediana_rota()   # (antes de nada: con ellos, la tanda se perdería o saldría mal)
     if viejo:
         print(f"ERROR: {viejo}")
         sys.exit(1)

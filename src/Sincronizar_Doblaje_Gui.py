@@ -44,7 +44,7 @@ import zlib
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = '1.4.27'
+VERSION = '1.4.28'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 # el icono de las ondas (pedido del usuario, 29-10-2026), en la esquina de la ventana y en la barra de tareas
 ICONO = os.path.join(AQUI, "Sync_Master.ico")
@@ -1295,6 +1295,10 @@ class App:
         aviso = sd.numpy_viejo(python=python_analisis()) if sd else None
         if aviso:
             self.master.after(2500, lambda: self._show_warning("numpy demasiado viejo", aviso))
+        # scipy con el filtro de mediana roto (sd.scipy_mediana_rota; la 1.15.1): igual
+        roto = sd.scipy_mediana_rota(python=python_analisis()) if sd and not aviso else None
+        if roto:
+            self.master.after(2500, lambda: self._show_warning("scipy con un fallo", roto))
 
     def _offer_downloads(self):
         """Descarga ffmpeg si falta (numpy/scipy ya están: si faltaran, la GUI no habría llegado a abrirse)."""
@@ -1881,6 +1885,8 @@ class App:
                 detail = status['version'] or "instalado"
                 if dep['key'] == 'numpy' and status['found'] and sd and sd.numpy_viejo(status['version']):
                     status = dict(status, found=False, viejo=True)      # (sd.NUMPY_MIN: con el 1 falla)
+                if dep['key'] == 'scipy' and status['found'] and sd and sd.scipy_mediana_rota():
+                    status = dict(status, found=False, roto=True)       # (la 1.15.1: el filtro de mediana)
             self.dependency_status[dep['key']] = status
             if status['found']:
                 icon, color, text = "✔", palette['ok'], f"{dep['label']}: {detail}"
@@ -1891,6 +1897,10 @@ class App:
                 icon, color = "✘", palette['error']
                 text = f"{dep['label']}: {detail}, demasiado viejo — hace falta el {sd.NUMPY_MIN} o posterior"
                 missing.append(f"{dep['label']} {sd.NUMPY_MIN} o posterior")
+            elif status.get('roto'):
+                icon, color = "✘", palette['error']
+                text = f"{dep['label']}: {detail}, con un fallo en el filtro de mediana — hay que actualizarlo"
+                missing.append(f"{dep['label']} sin ese fallo (actualizado)")
             else:
                 icon, color = "✘", palette['error']
                 text = f"{dep['label']}: NO encontrado — {dep['desc']}"
@@ -1905,8 +1915,9 @@ class App:
         if missing:
             self.status_text.set(
                 "Aviso: faltan dependencias obligatorias: " + ", ".join(missing) +
-                (". Actualiza numpy como dice el aviso y vuelve a abrir el programa (el que ya está cargado no cambia)."
-                 if self.dependency_status.get('numpy', {}).get('viejo') else
+                (". Actualízalo como dice el aviso y vuelve a abrir el programa (el que ya está cargado no cambia)."
+                 if self.dependency_status.get('numpy', {}).get('viejo')
+                 or self.dependency_status.get('scipy', {}).get('roto') else
                  ". Pulsa «Descargar lo que falta» o instálalas y usa «Verificar de nuevo».")
             )
         if hasattr(self, 'descargar_button'):
