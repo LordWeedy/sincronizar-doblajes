@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.29'
+VERSION = '1.4.30'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -2484,6 +2484,150 @@ def pruebas_sueltas(carpeta=CARPETA):
         fallos.append(f"revienta ({type(e).__name__}: {e})")
     out.append(("otro_montaje_aviso", "un doblaje de otro montaje (el desfase va y vuelve muchas veces) se avisa, también "
                                       "en una ventana; uno del mismo montaje, no", fallos))
+    # (1.4.30; El increíble Hulk T3, AVI de Telegram: el inglés de otro máster en MP3 se parecía al Blu-ray 0,37-0,74,
+    # el castellano 0,04-0,31) elegir_pistas con sonido fabricado (150 s): el original, fondo y voz (sílabas al azar); su
+    # versión original de otro máster, el mismo con un zumbido grave fuerte (la onda se le parece ~0,45, los diálogos
+    # igual); un doblaje con otro fondo y otra voz, y otro con el MISMO fondo y otra voz (la trampa: la música en común).
+    # 1) con idioma (spa, eng): el inglés es la guía aunque se parezca menos de 0,5; 2) sin idioma: la versión original
+    # se reconoce por sus diálogos (guía, y no se sincroniza como otra doblada); 3) sin idioma y sin versión original
+    # (dos doblajes con la música en común): ninguna se da por versión original
+    fallos = []
+    rng_p = np.random.default_rng(30)
+    AR = sd.AR
+    sos_vp = sd.butter(4, (300, 3000), btype="band", fs=AR, output="sos")
+    sos_gp = sd.butter(4, 250, btype="low", fs=AR, output="sos")
+    sos_zp = sd.butter(4, (40, 120), btype="band", fs=AR, output="sos")
+
+    def silabas_p(dur, frases):
+        e = np.zeros(int(dur * 100), np.float32)
+        for f0, f1 in frases:
+            t = f0
+            while t < f1:
+                n = rng_p.uniform(0.12, 0.3)
+                e[int(t * 100):int(min(t + n, f1) * 100)] = rng_p.uniform(0.4, 1.0)
+                t += n + rng_p.uniform(0.03, 0.12)
+        return np.repeat(e, AR // 100)
+
+    N_p = 150 * AR
+    frases_p = [(t, t + rng_p.uniform(2, 4)) for t in np.arange(3, 145, 6.0)]
+    voz_p = lambda: (sd.sosfiltfilt(sos_vp, rng_p.standard_normal(N_p)) * silabas_p(150, frases_p)).astype(np.float32)
+    fondo_p = lambda: (0.3 * sd.sosfiltfilt(sos_gp, rng_p.standard_normal(N_p))).astype(np.float32)
+    fondo_o = fondo_p()
+    orig_p = fondo_o + voz_p()
+    zumbido = sd.sosfiltfilt(sos_zp, rng_p.standard_normal(N_p)).astype(np.float32)
+    vo_p = orig_p + zumbido * (2.0 * float(orig_p.std()) / float(zumbido.std()))
+    dob_otro = fondo_p() + voz_p()
+    dob_mismo = fondo_o + voz_p()
+    dob_mismo2 = fondo_o + voz_p()
+    estereo = lambda x: np.stack([x, x], axis=1).astype(np.float32)
+    pista_p = lambda n, idioma: dict(index=n, _n=n, codec_name="mp3", channels=2,
+                                     tags={"language": idioma} if idioma else {})
+    viejo_pistas = sd.pistas_audio
+    try:
+        for nombre_p, pistas, audios_p, bien in (
+                ("con idioma: el inglés, guía aunque se parezca poco", [pista_p(1, "spa"), pista_p(2, "eng")],
+                 [dob_otro, vo_p], lambda r: r[0]["_n"] == 1 and r[1] is not None and r[1]["_n"] == 2),
+                ("sin idioma: la versión original, por sus diálogos", [pista_p(1, ""), pista_p(2, "")],
+                 [dob_mismo, vo_p],
+                 lambda r: r[0]["_n"] == 1 and r[1] is not None and r[1]["_n"] == 2 and not r[4]),
+                ("sin idioma y sin versión original (la música en común)", [pista_p(1, ""), pista_p(2, "")],
+                 [dob_mismo, dob_mismo2], lambda r: r[1] is None and [s["_n"] for s in r[4]] == [2])):
+            sd.pistas_audio = lambda ruta, pistas=pistas: [dict(s) for s in pistas]
+            msgs_p = []
+            r = sd.elegir_pistas("doblaje.mkv", estereo(orig_p), None, None, msgs_p.append,
+                                 [estereo(a) for a in audios_p], "eng", "spa")
+            if not bien(r):
+                fallos.append(f"{nombre_p}: sincroniza {r[0]['_n']}, guía {r[1]['_n'] if r[1] else None}, otras "
+                              f"{[s['_n'] for s in r[4]]} ({' / '.join(msgs_p)})")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    finally:
+        sd.pistas_audio = viejo_pistas
+    out.append(("guia_poco_parecida", "la versión original es la guía aunque se parezca poco (otro máster): con idioma, "
+                                      "o sin él por sus diálogos; dos doblajes con la música en común no", fallos))
+    # (1.4.30; El increíble Hulk 3x07: la cabecera castellana iba 0,68 s tarde de su inglés dentro del AVI, más de lo que
+    # busca el contraste, ±0,6 s; se quedaba con un pico de su música y los 0,68 s se oían dos veces) contrastar_doblada
+    # con sonido fabricado (300 s, música con ritmo: golpes cada 0,5 s y un tono que cambia cada compás): la doblada como
+    # el original, salvo 100-180 s, que va 0,68 s tarde (en 100 repite 0,68 s; en 180 se los salta). Tiene que salir un
+    # trozo con -0,68 s y sus dos cortes donde salta, a ±0,1 s
+    fallos = []
+    try:
+        rng_m = np.random.default_rng(7)
+        t_m = np.arange(300 * AR) / AR
+        golpes = np.zeros(len(t_m), np.float32)
+        for tg in np.arange(0, 300, 0.5):
+            i = int(tg * AR)
+            golpes[i:i + int(0.06 * AR)] += np.exp(-np.arange(int(0.06 * AR)) / (0.01 * AR))[:len(golpes[i:i + int(0.06 * AR)])]
+        notas = rng_m.uniform(110, 440, 300 // 2 + 1)
+        tono = np.sin(2 * np.pi * notas[(t_m // 2).astype(int)] * t_m).astype(np.float32)
+        y_m = (golpes * sd.sosfiltfilt(sos_gp, rng_m.standard_normal(len(t_m))) * 4 + 0.3 * tono
+               + 0.05 * rng_m.standard_normal(len(t_m))).astype(np.float32)
+        d_m = int(0.68 * AR)
+        x_m = np.concatenate([y_m[:100 * AR], y_m[100 * AR - d_m:180 * AR - d_m], y_m[180 * AR:]])
+        db_m = sd.niveles_db(x_m.reshape(-1, 1), AR)
+        # (y con un corte de tramo 3 s antes de donde salta, como en el 3x07: el salto no va en el corte, va en 100)
+        for nombre_m, L_m, cortes_m in (("en medio de un tramo", [0.0], []),
+                                        ("3 s después del corte de un tramo", [0.0, 0.0], [sd.corte_exacto(db_m, 97.0)])):
+            nL, nc, inf = sd.contrastar_doblada(x_m, y_m, L_m, cortes_m, 300.0, lambda: db_m)
+            partes = [(round(a, 1), round(b, 1), round(d, 3)) for a, b, d, *_ in inf.get("partes", [])]
+            trozo = [pt for pt in partes if abs(pt[2] + 0.68) < 0.02]
+            saltos = sorted(c["c"] for c, l0, l1 in zip(nc, nL, nL[1:]) if abs(l1 - l0) > 0.3)
+            if not trozo or not any(abs(s - 100) < 0.1 for s in saltos) or not any(abs(s - 180) < 0.1 for s in saltos):
+                fallos.append(f"{nombre_m}: partes {partes}, cortes donde cambia {[round(s, 2) for s in saltos]}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("contraste_lejos", "un trozo del castellano desplazado más de lo que busca el contraste (0,68 s) se "
+                                   "corrige, con los cortes justo donde salta", fallos))
+    # (1.4.30; El increíble Hulk 3x06: el contraste movió tres trozos con 1-4 ventanas al revés, 127-158 ms) repasar_contraste
+    # con sonido fabricado (240 s de ruido de banda ancha): la doblada va 0,13 s antes en 60-120 s y el contraste ha dejado
+    # ese tramo con +0,10; el repaso lo lleva a -0,13 (±10 ms) sin tocar los otros dos. Y si todo está bien, nada
+    fallos = []
+    try:
+        y_r = sd.sosfiltfilt(sd.butter(4, 3500, fs=AR, output="sos"), rng_m.standard_normal(240 * AR)).astype(np.float32)
+        d_r = int(0.13 * AR)
+        x_r = np.concatenate([y_r[:60 * AR], y_r[60 * AR - d_r:120 * AR - d_r], y_r[120 * AR:]])
+        db_r = sd.niveles_db(x_r.reshape(-1, 1), AR)
+        cortes_r = [sd.corte_exacto(db_r, 60.0), sd.corte_exacto(db_r, 120.0)]
+        L_r, lineas_r = sd.repasar_contraste(x_r, y_r, [0.0, 0.10, 0.0], cortes_r, 240.0)
+        if abs(L_r[1] + 0.13) > 0.01 or abs(L_r[0]) > 1e-9 or abs(L_r[2]) > 1e-9:
+            fallos.append(f"sale L {[round(v, 3) for v in L_r]} ({' / '.join(lineas_r)})")
+        L_b, lineas_b = sd.repasar_contraste(x_r, y_r, [0.0, -0.13, 0.0], cortes_r, 240.0)
+        if [round(v, 3) for v in L_b] != [0.0, -0.13, 0.0] or lineas_b:
+            fallos.append(f"bien colocado, lo toca: L {[round(v, 3) for v in L_b]} ({' / '.join(lineas_b)})")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("repaso_contraste", "un tramo que el contraste ha dejado desplazado se lleva donde dicen sus ventanas "
+                                    "(y lo que está bien no se toca)", fallos))
+    # (1.4.30; El increíble Hulk 3x01, 47:48: el recorte quitaba 0,33 s de silencio digital y 0,54 s de ruido de fondo a
+    # -46/-66 dB, y avisaba de «recorte fuera del silencio») recorte_se_oye: lo de fuera del silencio a -50 dB no se oye;
+    # a -30 dB, sí
+    fallos = []
+    try:
+        db_s = np.full(1000, -20.0, np.float32)           # 10 s a -20 dB
+        db_s[400:433] = -140.0                              # 4,00-4,33: silencio digital
+        db_s[433:487] = -50.0                               # 4,33-4,87: ruido de fondo
+        c_s = dict(c=4.165, q0=4.0, q1=4.33, suelo=-140.0)
+        if sd.recorte_se_oye(c_s, db_s, 4.0, 4.87):
+            fallos.append("avisa de un recorte que solo quita silencio y ruido de fondo a -50 dB")
+        db_s[433:487] = -30.0
+        if not sd.recorte_se_oye(c_s, db_s, 4.0, 4.87):
+            fallos.append("no avisa de un recorte que quita sonido a -30 dB")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("recorte_casi_silencio", "un recorte que además del silencio solo quita ruido de fondo muy bajo no se "
+                                         "avisa; uno que quita algo que se oye, sí", fallos))
+    # (1.4.30; El increíble Hulk 3x04 y 3x06: «El golpe DVDRipSpanish English DivX» en el nombre del vídeo final)
+    fallos = []
+    for texto_n, esperado_n in (("El_Increible_Hulk_3x04_El_golpe_DVDRipSpanish_English_DivX", "El golpe"),
+                                ("El_Increible_Hulk_3x06_Jake_DVDRipSpanish_English_DivXcifirip_tusseries", "Jake"),
+                                ("El_Increible_Hulk_3x01_Metamorfosis_DVD+DVBSpanish_English", "Metamorfosis"),
+                                ("Serie 1x03 El regreso [TDTrip] dual esp ale 720p", "El regreso"),
+                                ("Xena.6x10.El.regreso.DVDRip.XviD", "El regreso"),
+                                ("Becker 1x02 Divorcio a la americana", "Divorcio a la americana"),
+                                ("El Increible Hulk 3x07 Detrás del volante.", "Detrás del volante")):
+        if sd.limpiar_nombre(texto_n, True) != esperado_n:
+            fallos.append(f"«{texto_n}» -> «{sd.limpiar_nombre(texto_n, True)}» (se esperaba «{esperado_n}»)")
+    out.append(("nombre_sin_ripeo", "el nombre del episodio sin etiquetas de ripeo pegadas (DVDRipSpanish...)", fallos))
     # (1.4.24; El increíble Hulk 1x02: dos frases 8 s antes y, donde se dicen, silencio, sin que nada avisara)
     # voz_contra_voz con las voces fabricadas de un episodio de 120 s: frases cada 6 s, el castellano 0,2-0,3 s más
     # tarde y más largo o más corto (lo normal en un doblaje): nada; una frase 8 s antes: descolocada; una que el

@@ -135,7 +135,16 @@ No hace falta saber qué pistas trae cada archivo: el programa lo averigua solo.
   español, la que no diga "latino". Las del idioma del original (o "qaa", la versión original de
   la TDT) son la versión original: se usan de guía para medir y NO se copian, porque ya van en el
   vídeo original.
-- Las pistas sin idioma se comparan con el original.
+- Las pistas sin idioma se comparan con el original. Mejor con el idioma puesto, sobre todo la
+  versión original, que así sirve de guía para medir: un AVI no puede guardarlo; se pasa a MKV con
+  MKVToolNix (sin recodificar) y se le pone ahí.
+  Desde la 1.4.30, si ninguna lleva el idioma del original, la versión original se reconoce por sus
+  diálogos: van con los del original aunque sea otro máster o un MP3 (en unos AVI de El increíble
+  Hulk, 0,94-0,98 frente a 0,30-0,42 del castellano, que compartía la música). El informe lo dice
+  ("versión original por sus diálogos").
+- La versión original sirve de guía aunque se parezca poco al original (otro máster, en MP3: 0,37-0,74
+  en esos Hulk) si se parece al menos 0,3 y 0,2 más que la pista doblada. Antes pedía 0,5 y algunos
+  episodios se medían con la imagen, con más cortes y avisos.
 - Las etiquetas no se dan por buenas sin más: si la pista marcada como castellano tiene los
   mismos diálogos que el original, es la versión original mal etiquetada. Entonces las pistas se
   eligen por el audio y el informe lo avisa.
@@ -455,6 +464,16 @@ castellano se parece demasiado poco al original para comprobarlo, lo dice (tambi
 lo deja como antes. Con el tono corregido (DVD PAL) compara la envolvente de los graves. Las demás
 pistas dobladas del archivo se comprueban igual, cada una por su cuenta. Un tramo entre dos cortes
 demasiado corto para una ventana entera (7-16 s) se mide con una a su medida.
+Desde la 1.4.30:
+- Un trozo del castellano desplazado más de 0,6 s dentro del propio archivo (la cabecera de un AVI
+  de El increíble Hulk, 0,68 s) también se ve: lo que no encaja cerca se busca hasta 3 s y, si varias
+  ventanas seguidas encajan claramente mejor lejos, todas en el mismo sitio, ese trozo se corrige, con
+  el corte justo donde salta el castellano (si no, esos 0,68 s se oían dos veces). El corte sale en la
+  lista como "donde el castellano salta dentro del doblaje".
+- Antes de montar, el castellano ya corregido se monta a 8 kHz y se vuelve a comprobar con el original.
+  Si algún tramo sigue desplazado más de 25 ms (con 3 ventanas o más), se lleva donde dicen y se queda
+  así solo si al volver a comprobarlo queda mejor ("Repaso del contraste: ..."). En otro Hulk, tres
+  trozos corregidos con 1-4 ventanas se habían movido al revés y quedaban 127-158 ms desplazados.
 
 Si el doblaje se mezcló con otra música u otras risas y su audio no se parece al original,
 pero los dos archivos son vídeos, el programa mide solo con los cambios de plano de la imagen
@@ -570,6 +589,8 @@ más largo que su pausa, va donde sus dos bordes caen en pausas de la voz ("Reco
 ..., con sus dos bordes en pausas de la voz"), y lo que no se coloca empieza donde acaba la frase que
 lo cruza ("Lo que no se coloca empieza en ..."). Y los rellenos con el audio original se igualan de
 verdad al volumen del doblaje (hasta +12 dB, sin pasar de -1 dBFS; antes, como mucho +6 dB).
+Desde la 1.4.30, un recorte que además del silencio solo quita ruido de fondo muy bajo (que no pasa de
+-45 dB) no se avisa como "recorte fuera del silencio": no se oye. La lista de cortes lo dice.
 Desde la 1.4.12, también en los dos idiomas donde se empalma con el original, y antes que nada en
 castellano: un corte que empalma con lo que le falta al doblaje va donde acaba o empieza la frase
 castellana que lo cruce (hasta 1,5 s: "Empalme del corte ...: a ..., donde acaba la frase"). La frase

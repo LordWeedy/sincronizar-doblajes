@@ -44,7 +44,7 @@ import zlib
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = '1.4.29'
+VERSION = '1.4.30'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 # el icono de las ondas (pedido del usuario, 29-10-2026), en la esquina de la ventana y en la barra de tareas
 ICONO = os.path.join(AQUI, "Sync_Master.ico")
@@ -1459,7 +1459,10 @@ class App:
         como = ttk.Label(titulo, style="Enlace.TLabel", text="ⓘ Cómo funciona", cursor="question_arrow")
         como.pack(side="left", padx=(12, 0))
         Globo(como, "Añade el doblaje (el vídeo o el audio en castellano) y la RAW (el vídeo original): el "
-                    "programa hace el resto solo.\n\nSubtítulos: si hay un .srt con el mismo nombre que la "
+                    "programa hace el resto solo.\n\nSi el doblaje trae varias pistas de audio, mejor con su "
+                    "idioma puesto (castellano, inglés...): así la versión original sirve de guía para medir, "
+                    "que es lo más fiable. Un AVI no puede guardarlo: pásalo a MKV con MKVToolNix (sin "
+                    "recodificar) y pónselo ahí.\n\nSubtítulos: si hay un .srt con el mismo nombre que la "
                     "RAW, se usa y se ajusta, sea de la versión que sea.\n\nSolo para ajustar un subtítulo a "
                     "un vídeo ya terminado: añade el vídeo como RAW y el .srt, sin doblaje.\n\nClic derecho en "
                     "una fila para cambiarla o quitarla.", self._get_palette, ancho=520)
