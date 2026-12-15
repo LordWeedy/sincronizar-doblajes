@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.30'
+VERSION = '1.4.31'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -1694,6 +1694,21 @@ def pruebas_sueltas(carpeta=CARPETA):
         fallos.append(f"sin estricto, el tramo sin medida no va como el de al lado: L {[round(v * 1000) for v in L_no]}")
     if len(L_es) != 2 or abs(L_es[0] + 0.120) > 0.005 or abs(L_es[1]) > 1e-9:
         fallos.append(f"estricto, el tramo sin medida no se queda donde estaba: L {[round(v * 1000) for v in L_es]}")
+    # (1.4.31) estricto, un trozo de 30 s (unas 4 ventanas) 120 ms tarde no se aparta de la imagen: con menos de
+    # CONTRASTE_FIRME ventanas los trozos se iban por picos falsos de la música (El increíble Hulk 3x11 y 3x13); sin
+    # estricto, el contraste sí lo ve
+    xs = x0.copy()
+    xs[120 * AR:150 * AR] = x0[120 * AR - d:150 * AR - d]
+    for t_ in (120, 150):
+        xs[int((t_ - 0.4) * AR):int((t_ + 0.4) * AR)] = 0
+    db_s = sd.niveles_db(xs.reshape(-1, 1), AR)
+    L_ns, _, inf_ns = sd.contrastar_doblada(xs, y, [0.0], [], 300.0, lambda: db_s)
+    L_s, _, inf_s = sd.contrastar_doblada(xs, y, [0.0], [], 300.0, lambda: db_s, estricto=True)
+    if inf_ns["estado"] != "corregido":
+        fallos.append(f"sin estricto, el trozo de 30 s 120 ms tarde no se ve ({inf_ns['estado']})")
+    if any(abs(v) > 1e-9 for v in L_s):
+        fallos.append(f"estricto, un trozo de 30 s (pocas ventanas) se aparta de la imagen: L "
+                      f"{[round(v * 1000) for v in L_s]} ms")
     sug = sd.avisos_descolocados([(99.3, 108.6, 1.5, 4, 4)])[0]
     m = re.search(r"«(.+)»", sug)
     try:
@@ -2628,6 +2643,124 @@ def pruebas_sueltas(carpeta=CARPETA):
         if sd.limpiar_nombre(texto_n, True) != esperado_n:
             fallos.append(f"«{texto_n}» -> «{sd.limpiar_nombre(texto_n, True)}» (se esperaba «{esperado_n}»)")
     out.append(("nombre_sin_ripeo", "el nombre del episodio sin etiquetas de ripeo pegadas (DVDRipSpanish...)", fallos))
+    # (1.4.31; El increíble Hulk 3x11, 15-12-2026: «0:00-0:32.3 -281» no se entendía) las décimas de las correcciones a
+    # mano, con coma o con punto tras los dos puntos; «1.42» sigue siendo 1 min 42 s
+    fallos = []
+    try:
+        leidas = sd.leer_correcciones("0:00-0:32.3 -281; 0:32,3-1:10.9 -199; 1.42-1.50 +5; -100")
+        esperadas = [(0.0, 32.3, -0.281), (32.3, 70.9, -0.199), (102.0, 110.0, 0.005), (None, None, -0.1)]
+        if len(leidas) != 4 or any((a is None) != (b is None) or (a is not None and abs(a - b) > 1e-6)
+                                   for x, y in zip(leidas, esperadas) for a, b in zip(x, y)):
+            fallos.append(f"lee {leidas}")
+    except Exception as e:
+        fallos.append(f"no las entiende ({type(e).__name__}: {e})")
+    out.append(("correcciones_decimales", "las correcciones a mano con décimas («0:32.3» o «0:32,3»)", fallos))
+    # (1.4.31; El increíble Hulk 3x11 en PAL con la RAW NTSC fija: «45:28-46:08 +184» caía en 45:25-46:02 del doblaje,
+    # casi 2 minutos antes, y los minutos de «Avisos:» eran los del montaje, no los del vídeo que se reproduce) con la
+    # referencia fija y otra velocidad, las correcciones se dan, y los avisos y la lista para VLC se leen, con los
+    # minutos del vídeo final
+    fallos = []
+    F_r = 171 / 164
+    try:
+        db_r = np.full(300000, -70.0, np.float32)           # 3000 s en silencio: el corte, donde se pida
+        L_r, cortes_r = sd.aplicar_correcciones([(2728.2, 2768.3, 0.184)], [1.0], [], db_r, 3000.0,
+                                                lambda *a, **k: None, None, F_r)
+        bordes_r = [c["c"] for c in cortes_r]
+        dentro = [l_ for l_, a_, b_ in zip(L_r, [0.0] + bordes_r, bordes_r + [3000.0]) if a_ > 2000]
+        if len(bordes_r) != 2 or abs(bordes_r[0] - (2728.2 / F_r - 1.0)) > 1.1 or \
+                abs(bordes_r[1] - (2768.3 / F_r - 1.0)) > 1.1:
+            fallos.append(f"la corrección de 45:28-46:08 del vídeo final cae en {bordes_r} del doblaje (se esperaba "
+                          f"{2728.2 / F_r - 1.0:.1f}-{2768.3 / F_r - 1.0:.1f})")
+        elif not dentro or abs(dentro[0] - (1.0 + 0.184 / F_r)) > 1e-3:
+            fallos.append(f"mueve el trozo {dentro} (se esperaba {1.0 + 0.184 / F_r:.4f})")
+    except Exception as e:
+        fallos.append(f"las correcciones revientan ({type(e).__name__}: {e})")
+    mapa_r = dict(pre=0.0, k=0.0, L=[1.0], inicios=[0.0], fines=[3000.0], vel=[171, 164])
+    for aviso_r, esperado_r in (
+            ("relleno 46:02.94-46:04.29: 1.3 s con el audio original, conviene escuchar las uniones", "48:00-48:03: al "),
+            ("corte 43:33.14: sin silencio claro, conviene escucharlo", "45:25: hay un corte")):
+        try:
+            claro_r = sd.aviso_claro(aviso_r, mapa_r, F_r)
+        except Exception as e:
+            claro_r = f"revienta ({type(e).__name__}: {e})"
+        if not claro_r.startswith(esperado_r):
+            fallos.append(f"«{aviso_r}» -> «{claro_r}» (se esperaba «{esperado_r}...»)")
+    tmp_r = tempfile.mkdtemp(prefix="reloj_final_")
+    try:
+        inf_r = os.path.join(tmp_r, "x_informe.txt")
+        with open(inf_r, "w", encoding="utf-8") as f:
+            f.write("Detalle de los avisos:\n"
+                    "    · corte 43:33.14: sin silencio claro, conviene escucharlo\n"
+                    "    · relleno 46:02.94-46:04.29: 1.3 s con el audio original, conviene escuchar las uniones\n"
+                    "Avisos: \n  - lo que sea\n"
+                    "Mapa: " + json.dumps(sd.mapa_al_original(mapa_r, sd.Fraction(171, 164))) + "\n")
+        puntos_r = sorted(q[0] for q in sd.puntos_a_revisar(inf_r))
+        esperados_r = [(2613.14 + 1.0) * F_r, 2762.94 * F_r]
+        if len(puntos_r) != 2 or any(abs(a - b) > 0.05 for a, b in zip(puntos_r, esperados_r)):
+            fallos.append(f"la lista para VLC va a {[round(x, 1) for x in puntos_r]} s (se esperaba "
+                          f"{[round(x, 1) for x in esperados_r]})")
+    except Exception as e:
+        fallos.append(f"la lista para VLC revienta ({type(e).__name__}: {e})")
+    finally:
+        shutil.rmtree(tmp_r, ignore_errors=True)
+    out.append(("reloj_del_video_final", "con la RAW fija y el doblaje a otra velocidad, las correcciones a mano, los "
+                "minutos de los avisos y la lista para VLC son los del vídeo final", fallos))
+    # (1.4.31; El increíble Hulk 3x11 y 3x13: con la guía que encaja en todo no se leía la imagen, y lo que el contraste
+    # corregía con 1-7 ventanas quedaba 100-440 ms desplazado de ella) arbitrar_con_imagen con un episodio fabricado de
+    # 600 s: cambios de plano cada 2,5 s, la imagen 50 ms desplazada de su sonido en todo el episodio (se descuenta) y el
+    # trozo 100-130 s corregido por el contraste a +0,30 s
+    fallos = []
+
+    def arbitrar_caso(nombre_a, ventanas_a, desfase_img, L_a, quitar_planos=False, esperado=None, fijos_esp=0,
+                      aviso_esp=None, destello=False):
+        try:
+            tm_a = np.arange(1.0, 600.0, 2.5)
+            if destello:            # (100-130 s, un cambio de plano cada 0,25 s: cualquier desfase encuentra uno)
+                tm_a = np.sort(np.concatenate([tm_a[(tm_a < 100) | (tm_a > 130)], np.arange(100.3, 129.8, 0.25)]))
+            verdad = np.array([desfase_img(t) for t in tm_a])
+            if quitar_planos:
+                fuera = (tm_a > 100) & (tm_a < 130)
+                tm_a, verdad = tm_a[~fuera], verdad[~fuera]
+            cambios_a = (tm_a, np.ones(len(tm_a)), tm_a + verdad + 0.05, np.ones(len(tm_a)))
+            cortes_a = [dict(c=100.0, q0=99.9, q1=100.1, suelo=-60.0), dict(c=130.0, q0=129.9, q1=130.1, suelo=-60.0),
+                        dict(c=300.0, q0=299.9, q1=300.1, suelo=-60.0)]
+            partes_a = [(0.0, 100.0, 0.0, 15, None), (100.0, 130.0, 0.30, ventanas_a, None),
+                        (130.0, 300.0, 0.0, 30, None), (300.0, 600.0, L_a[3] - 1.0, 50, None)]
+            con = dict(estado="corregido", partes=partes_a, dudas=[(95.0, 105.0, 100.0)])
+            nL, nc, fijos_a, av_a = sd.arbitrar_con_imagen(list(L_a), cortes_a, con, 600.0, cambios_a,
+                                                           lambda *a, **k: None)
+            ini_a, fin_a = sd.limites(nc, nL, 600.0)
+            nivel = lambda t: next(l_ for l_, a_, b_ in zip(nL, ini_a, fin_a) if a_ <= t < b_)
+            if abs(nivel(115.0) - esperado) > 0.003 or abs(nivel(50.0) - 1.0) > 1e-6:
+                fallos.append(f"{nombre_a}: el trozo 100-130 s va a {nivel(115.0):.3f} (se esperaba {esperado:.3f})")
+            if len(fijos_a) != fijos_esp:
+                fallos.append(f"{nombre_a}: {len(fijos_a)} trozos que no repasar (se esperaban {fijos_esp})")
+            if aviso_esp and not any(aviso_esp in a for a in av_a):
+                fallos.append(f"{nombre_a}: sin el aviso «{aviso_esp}» ({av_a})")
+            if not aviso_esp and av_a:
+                fallos.append(f"{nombre_a}: avisos que no tocan ({av_a})")
+            if esperado == 1.0 and len(nc) != 1:
+                fallos.append(f"{nombre_a}: quedan {len(nc)} cortes (se esperaba solo el de 300 s, que es suyo)")
+        except Exception as e:
+            fallos.append(f"{nombre_a}: revienta ({type(e).__name__}: {e})")
+
+    igual = lambda t: 1.0
+    arbitrar_caso("corregido con 3 ventanas y la imagen lo contradice", 3, igual, [1.0, 1.3, 1.0, 1.0], esperado=1.0,
+                  fijos_esp=1, aviso_esp="corregido con la imagen")
+    arbitrar_caso("corregido con 3 ventanas y la imagen lo confirma", 3, lambda t: 1.3 if 100 < t < 130 else 1.0,
+                  [1.0, 1.3, 1.0, 1.0], esperado=1.3)
+    arbitrar_caso("corregido con 12 ventanas (firme) aunque la imagen diga otra cosa", 12, igual, [1.0, 1.3, 1.0, 1.0],
+                  esperado=1.3)
+    arbitrar_caso("sin cambios de plano, entre dos trozos que van igual", 3, igual, [1.0, 1.3, 1.0, 1.0],
+                  quitar_planos=True, esperado=1.0, fijos_esp=1, aviso_esp="corregido con la imagen")
+    arbitrar_caso("un destello (un cambio de plano cada 0,25 s) no confirma nada por casualidad", 3, igual,
+                  [1.0, 1.3, 1.0, 1.0], esperado=1.0, fijos_esp=1, aviso_esp="corregido con la imagen", destello=True)
+    arbitrar_caso("sin cambios de plano y los de al lado no van igual", 3,
+                  lambda t: 1.0 if t < 130 else 1.5, [1.0, 1.3, 1.5, 1.5], quitar_planos=True, esperado=1.3,
+                  aviso_esp="con poca medida")
+    out.append(("contraste_con_la_imagen", "con guía, lo que el contraste corrige con pocas ventanas lo confirma la "
+                "imagen del doblaje (descontado lo que se aparta de su sonido): si lo contradice, va donde ella; sin "
+                "imagen, un trozo suelto entre dos iguales va como ellos; lo firme no se toca", fallos))
     # (1.4.24; El increíble Hulk 1x02: dos frases 8 s antes y, donde se dicen, silencio, sin que nada avisara)
     # voz_contra_voz con las voces fabricadas de un episodio de 120 s: frases cada 6 s, el castellano 0,2-0,3 s más
     # tarde y más largo o más corto (lo normal en un doblaje): nada; una frase 8 s antes: descolocada; una que el

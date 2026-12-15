@@ -54,7 +54,7 @@ from scipy import fft as sp_fft
 import limpiar_vhs
 import forzados_vo
 
-VERSION = '1.4.30'
+VERSION = '1.4.31'
 
 
 def _version_programa():
@@ -839,6 +839,7 @@ def _codificar_con_plan(out, fs, layout, codec, bitrate, path, original):
 MANTENER_ORIGINAL = False     # --mantener-original
 _REFERENCIA = ContextVar("referencia_fija", default=None)
 MARCA_REFERENCIA = "Referencia fija: "
+MARCA_TIEMPOS = "Tiempos del resultado: "
 
 
 def _ruta_normal(ruta):
@@ -858,6 +859,14 @@ def referencia_fijar_velocidad(vel):
 def referencia_requiere_cambio():
     contexto = _REFERENCIA.get()
     return contexto is not None and contexto["factor"] != 1
+
+
+def escala_final():
+    """Con la referencia fija y otra velocidad (PAL con la RAW NTSC), cuánto más largo es el vídeo final que el montaje:
+    un tiempo «del resultado» del montaje, por esto, es el del vídeo que se reproduce; si no, 1. Las correcciones a mano
+    se escriben con los minutos del vídeo final, y la lista de avisos y la de VLC los dan en él (El increíble Hulk 3x11,
+    15-12-2026: una corrección para 45:28 caía casi 2 minutos antes, y los avisos no eran los minutos del vídeo)."""
+    return float(_REFERENCIA.get()["factor"]) if referencia_requiere_cambio() else 1.0
 
 
 def _referencia_para(ruta):
@@ -3479,9 +3488,15 @@ AVISOS_CLAROS = [
     (r"^no se ha podido comprobar que el castellano vaya a la par de la guía",
      lambda m: "No se ha podido comprobar que el castellano vaya a la par de la versión original que trae el doblaje; "
                "se ha dado por bueno"),
+    # (1.4.31: no es que el castellano vaya mal con su imagen, sino que el castellano y la versión original que trae el
+    # archivo no van a la par entre ellos; el usuario lo leía como lo primero, y veía el doblaje bien)
     (r"^el castellano no iba a la par de la guía dentro del doblaje \(hasta (\d+) ms",
-     lambda m: f"Dentro del doblaje, el castellano no iba a la par de su versión original (hasta {m[1]} ms) y se ha "
-               "corregido; comprueba que las voces cuadran con los labios"),
+     lambda m: f"Dentro del doblaje, el castellano y la versión original que trae no iban a la par (hasta {m[1]} ms): el "
+               "castellano se ha colocado con su propio sonido; comprueba que las voces cuadran con los labios"),
+    (r"^{T}-{T}: corregido con la imagen \(", lambda m: f"{m[1]}-{m[2]}: el castellano se ha colocado con la imagen (la "
+                                                         "medida del sonido era poco fiable); escúchalo"),
+    (r"^{T}-{T}: el castellano se ha movido con poca medida",
+     lambda m: f"{m[1]}-{m[2]}: aquí el castellano se ha movido con poca medida y sin imagen que lo confirme; escúchalo"),
     (r"^limpieza: (\d+) tramos? de ruido bajan? menos de ([\d.,]+) dB",
      lambda m: f"Limpieza del ruido: en {m[1]} trozos apenas ha bajado (menos de {_coma(m[2])} dB); escúchalos si "
                "molesta"),
@@ -3489,10 +3504,11 @@ AVISOS_CLAROS = [
 AVISOS_CLAROS = [(re.compile(r.replace("{T}", _T)), f) for r, f in AVISOS_CLAROS]
 
 
-def aviso_claro(aviso, mapa=None):
+def aviso_claro(aviso, mapa=None, escala=1.0):
     """Un aviso (de los de siempre) en palabras sencillas y con los minutos del vídeo final: los «del doblaje» y los de
-    los cortes se llevan a él con mapa (mapear); los demás ya son de él. Uno que no se reconoce queda igual, con los
-    minutos así."""
+    los cortes se llevan a él con mapa (mapear); los demás ya son del resultado. escala (escala_final): con la referencia
+    fija y otra velocidad, del resultado al vídeo final. Uno que no se reconoce queda igual, con los minutos así."""
+    # (aquí, al resultado del montaje; al vídeo final, con escala, en la pasada de abajo, que los vuelve a leer todos)
     fin = ((lambda x, arriba=False: minuto(mapear(_s(x), mapa), arriba)) if mapa else
            (lambda x, arriba=False: minuto(_s(x), arriba)))
     a = re.sub(rf"{_T}-{_T} del doblaje", lambda m: f"{fin(m[1])}-{fin(m[2], True)}", aviso)
@@ -3500,9 +3516,11 @@ def aviso_claro(aviso, mapa=None):
     a = re.sub(rf"entre {_T} y {_T} del doblaje", lambda m: f"entre {fin(m[1])} y {fin(m[2], True)}", a)
     a = re.sub(rf"{_T} hasta el final del doblaje", lambda m: f"{fin(m[1])} hasta el final", a)
     a = re.sub(rf"^corte {_T}", lambda m: f"corte {fin(m[1])}", a)
-    # (los demás, ya del vídeo final: solo sin centésimas, los trozos hacia fuera)
-    a = re.sub(rf"{_T}-{_T}", lambda m: f"{minuto(_s(m[1]))}-{minuto(_s(m[2]), True)}", a)
-    a = re.sub(rf"(?<![\d:.]){_T}(?!\d)", lambda m: minuto(_s(m[1])), a)
+    # (todos, ya del resultado: al vídeo final con escala y sin centésimas, los trozos hacia fuera; en una sola pasada,
+    # que con escala leer dos veces el mismo minuto lo llevaba dos veces)
+    a = re.sub(rf"{_T}-{_T}|(?<![\d:.]){_T}(?!\d)",
+               lambda m: (f"{minuto(_s(m[1]) * escala)}-{minuto(_s(m[2]) * escala, True)}" if m[1] is not None
+                          else minuto(_s(m[3]) * escala)), a)
     for patron, claro in AVISOS_CLAROS:
         m = patron.search(a)
         if m:
@@ -7663,8 +7681,8 @@ def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto
     cada uno va con su desplazamiento: los cambios dentro de un tramo, con un corte en el silencio entre las ventanas de
     cada lado (dame_db(): niveles de la pista doblada cada 10 ms, solo si hace falta cortar). Un tramo demasiado corto
     para una ventana entera se mide con una a su medida (si se parece CONTRASTE_CORTO o más).
-    estricto (medido con la imagen: otra mezcla, menos que compartir): cada trozo necesita 3 ventanas buenas, y un tramo
-    sin medida se queda donde lo pone la imagen (no como el de al lado).
+    estricto (medido con la imagen: otra mezcla, menos que compartir): cada trozo necesita CONTRASTE_FIRME ventanas
+    buenas, y un tramo sin medida se queda donde lo pone la imagen (no como el de al lado).
     Devuelve (L, cortes, informe): informe = dict(estado "corregido" | "igual" | "sin_medida", n ventanas buenas,
     mediana en s, partes [(desde, hasta, desplazamiento en s, ventanas, nota)] en s del doblaje, nuevos cortes)."""
     largo, paso = CONTRASTE_VENTANA
@@ -7692,8 +7710,10 @@ def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto
     mediana = float(np.median(picos[buenas])) / 1000
     trozos = trozos_contraste(C, picos, fuerza)
     if estricto:
+        # (lo medido con la imagen no se aparta de ella con menos de CONTRASTE_FIRME ventanas: con 3-7, en dos episodios
+        # de El increíble Hulk medidos con la imagen, los trozos se iban 80-430 ms por picos falsos de la música; 1.4.31)
         for t in trozos:
-            if len(t["apoyo"]) < 3:
+            if len(t["apoyo"]) < CONTRASTE_FIRME:
                 t["apoyo"] = []
     # trozos desplazados más de lo que se busca (CONTRASTE_BUSCA): la cabecera del Hulk 3x07, 0,68 s, se tomaba por un
     # pico falso de su música a ±0,6 s y se quedaba repetida
@@ -7920,20 +7940,25 @@ def verificar_contraste(x, y, L, cortes, en_len, excluir=(), envolvente=False):
                 descolocados=descolocados)
 
 
-REPASO_VENTANAS = 3          # ventanas buenas de un tramo que, ya contrastado, siguen diciendo que va desplazado...
+# ventanas buenas de un tramo que, ya contrastado, siguen diciendo que va desplazado... (1.4.31: como lo firme del
+# contraste, CONTRASTE_FIRME; con 3, en el Hulk 3x11 un tramo se movía 47 ms con solo 3 ventanas)
+REPASO_VENTANAS = 8
 REPASO_RESIDUO = 25.0        # ms ...más que esto (lo mismo que se avisa al final como «desfase residual»)
 
 
-def repasar_contraste(x, y, L, cortes, en_len, envolvente=False):
+def repasar_contraste(x, y, L, cortes, en_len, envolvente=False, fijos=()):
     """Repaso del contraste antes de montar: la pista doblada x, montada (a AR) como va a quedar, otra vez frente al
     original y (verificar_contraste). Un tramo que con REPASO_VENTANAS o más ventanas buenas sigue desplazado más de
     REPASO_RESIDUO se lleva a donde dicen, y se queda así solo si al volver a comprobarlo queda al menos a la mitad de lo
     que se apartaba y ningún otro tramo empeora. El increíble Hulk 3x06 (AVI con el castellano desajustado de su inglés):
     tres trozos corregidos con 1-4 ventanas se movieron al revés (quedaban 127-158 ms desplazados); la comprobación final
-    lo veía, pero solo avisaba, y el usuario lo oyó. Devuelve (L, líneas del informe)."""
+    lo veía, pero solo avisaba, y el usuario lo oyó. fijos: [(desde, hasta)] en s del doblaje que ha colocado la imagen
+    (arbitrar_con_imagen): no se mueven. Devuelve (L, líneas del informe)."""
     v0 = verificar_contraste(x, y, L, cortes, en_len, (), envolvente)
+    fijo = lambda i: any(a_ - 1e-6 <= (v0["coloc"][i][0] + v0["coloc"][i][1]) / 2 - L[i] <= b_ + 1e-6
+                         for a_, b_ in fijos)
     malos = {i: med for i, (n, med) in enumerate(v0["por_seg"])
-             if med is not None and n >= REPASO_VENTANAS and abs(med) > REPASO_RESIDUO}
+             if med is not None and n >= REPASO_VENTANAS and abs(med) > REPASO_RESIDUO and not fijo(i)}
     if not malos:
         return L, []
     nL = [l_ + malos.get(i, 0.0) / 1000 for i, l_ in enumerate(L)]
@@ -7959,10 +7984,130 @@ def repasar_contraste(x, y, L, cortes, en_len, envolvente=False):
     return [l_ + bien.get(i, 0.0) / 1000 for i, l_ in enumerate(L)], lineas
 
 
+# Con guía, el contraste mueve el castellano adonde lo pone su sonido frente al del original. Con muchas ventanas es una
+# medida de verdad (los AVI «DVD+DVB» traen el castellano de la tele puesto a mano sobre el vídeo del DVD, y su inglés,
+# de otro máster, tampoco va siempre a la par), pero con pocas salía por picos falsos de la música y nadie lo
+# comprobaba: con la guía que encaja en todo el episodio, la imagen no se lee (GUIA_SIN_IMAGEN). El increíble Hulk 3x11
+# (15-12-2026): los primeros 5 minutos, corregidos con 3-5 ventanas, quedaban 140-280 ms tarde de la imagen, y 45:28-46:08
+# (4 ventanas) 185 ms adelantado, y el usuario lo oyó; en el 3x13, seis trozos de 1-7 ventanas se iban 100-440 ms, cuando
+# la imagen del doblaje iba seguida. Ahora lo corregido con pocas ventanas se confirma con la imagen del doblaje
+# (descontado lo que su imagen se aparta de su sonido donde el contraste mide firme): si la imagen lo contradice, va
+# donde ella; sin imagen, un trozo suelto entre dos que van igual va como ellos.
+CONTRASTE_FIRME = 8          # ventanas buenas desde las que lo que mide el contraste no lo discute la imagen
+IMAGEN_CORTES_TROZO = 4      # cambios de plano que tienen que encajar en un trozo para que su imagen decida
+IMAGEN_BUSCA = 0.7           # s alrededor de donde lo pone el contraste en que se busca el cambio de plano del original
+IMAGEN_TOLERANCIA = 0.06     # s: lo que diga la imagen a menos de esto de lo corregido lo confirma (fotograma y medio)
+CORTES_CALIBRAR = 10         # cambios de plano en trozos firmes para saber cuánto se aparta la imagen de su sonido
+ISLA_MIN = 0.10              # s: un trozo sin imagen que se aparta esto de sus dos vecinos...
+ISLA_VECINOS = 0.04          # s: ...que no se apartan entre sí más que esto, va como ellos
+
+
+def arbitrar_con_imagen(L, cortes, contraste, dur, cambios, p):
+    """Lo que el contraste (contrastar_doblada, con guía) ha corregido con menos de CONTRASTE_FIRME ventanas, frente a
+    la imagen: cambios = (tm, sm, te, se) de cortes_de_los_dos (los del original a la velocidad del doblaje). Devuelve
+    (L, cortes, fijos [(desde, hasta)] en s del doblaje de lo que ha colocado la imagen, avisos)."""
+    tm, sm, te, se = cambios
+    ref = np.sort(np.asarray(te)[np.asarray(se) > 0.3])
+    # (sin los destellos, donde cualquier desfase encuentra un cambio de plano cerca: en la cabecera del Hulk 3x11 la
+    # imagen «confirmaba» un trozo corregido 150 ms de más)
+    dob, _ = sin_destellos(np.sort(np.asarray(tm)[np.asarray(sm) > 0.5]))
+    ref, _ = sin_destellos(ref)
+    L, cortes = list(L), list(cortes)
+    ini, fin = limites(cortes, L, dur)
+    partes = contraste.get("partes", [])
+    avisos, fijos = [], []
+    if len(ref) < 5 or len(dob) < 5 or not partes:
+        p("Contraste con la imagen: no hay bastantes cambios de plano para comprobarlo")
+        return L, cortes, fijos, avisos
+
+    def parte(i):
+        t = (ini[i] + fin[i]) / 2
+        return next((pt for pt in partes if pt[0] - 1e-6 <= t <= pt[1] + 1e-6), None)
+
+    # dónde pone la imagen cada tramo: el desfase de cada cambio de plano del doblaje con el del original más cercano
+    por_seg = [[] for _ in L]
+    for t in dob:
+        i = next((j for j in range(len(L)) if ini[j] + 0.5 < t < fin[j] - 0.5), None)
+        if i is None:
+            continue
+        x = t + L[i]
+        j = int(np.searchsorted(ref, x))
+        cerca = sorted((ref[q] - x for q in (j - 2, j - 1, j, j + 1) if 0 <= q < len(ref)), key=abs)
+        # (sin dudas: el siguiente cambio de plano del original, al menos al doble de lejos y a más de 0,3 s; con
+        # cortes muy seguidos, el más cercano puede serlo por casualidad)
+        if cerca and abs(cerca[0]) < IMAGEN_BUSCA and \
+                (len(cerca) < 2 or abs(cerca[1]) >= max(2 * abs(cerca[0]), abs(cerca[0]) + 0.3)):
+            por_seg[i].append(L[i] + cerca[0])
+    info = [parte(i) for i in range(len(L))]
+    firme = [pt is not None and pt[3] >= CONTRASTE_FIRME for pt in info]
+    debil = [pt is not None and pt[3] < CONTRASTE_FIRME and abs(pt[2]) >= CONTRASTE_MIN for pt in info]
+    if not any(debil):
+        return L, cortes, fijos, avisos
+    offs = [o - L[i] for i in range(len(L)) if firme[i] for o in por_seg[i]]
+    if len(offs) < CORTES_CALIBRAR:
+        p(f"Contraste con la imagen: solo {len(offs)} cambios de plano donde el contraste mide firme; no se puede saber "
+          "cuánto se aparta la imagen de su sonido y no se comprueba")
+        return L, cortes, fijos, avisos
+    c = float(np.median(offs))
+    p(f"Contraste con la imagen: {sum(debil)} trozo(s) corregidos con menos de {CONTRASTE_FIRME} ventanas, frente a la "
+      f"imagen del doblaje (que va {c * 1000:+.0f} ms respecto a su sonido donde el contraste mide firme; "
+      f"{len(offs)} cambios de plano; se descuenta):")
+    nL = list(L)
+    fiable = list(firme)            # (lo que vale de vecino para un trozo sin imagen)
+    sin_imagen = []
+    for i in range(len(L)):
+        if not debil[i]:
+            continue
+        v = info[i][3]
+        if len(por_seg[i]) >= IMAGEN_CORTES_TROZO:
+            objetivo = float(np.median(por_seg[i])) - c
+            fiable[i] = True
+            if abs(objetivo - L[i]) > IMAGEN_TOLERANCIA:
+                nL[i] = objetivo
+                fijos.append((ini[i], fin[i]))
+                p(f"  {mmss(ini[i])}-{mmss(fin[i])} del doblaje ({v} ventanas): la imagen lo pone "
+                  f"{(objetivo - L[i]) * 1000:+.0f} ms más allá ({len(por_seg[i])} cambios de plano); va donde ella")
+                avisos.append(f"{mmss(ini[i])}-{mmss(fin[i])} del doblaje: corregido con la imagen (el contraste, con "
+                              f"{v} ventanas, lo ponía {abs(objetivo - L[i]) * 1000:.0f} ms "
+                              f"{'antes' if objetivo > L[i] else 'después'}); conviene escucharlo")
+            else:
+                p(f"  {mmss(ini[i])}-{mmss(fin[i])} del doblaje ({v} ventanas): la imagen lo confirma "
+                  f"({len(por_seg[i])} cambios de plano)")
+        else:
+            sin_imagen.append(i)
+    for i in sin_imagen:
+        v = info[i][3]
+        if 0 < i < len(L) - 1 and fiable[i - 1] and fiable[i + 1]:
+            izq, der = nL[i - 1], nL[i + 1]
+            if abs(izq - der) <= ISLA_VECINOS and min(abs(L[i] - izq), abs(L[i] - der)) >= ISLA_MIN:
+                nL[i] = (izq + der) / 2
+                fijos.append((ini[i], fin[i]))
+                p(f"  {mmss(ini[i])}-{mmss(fin[i])} del doblaje ({v} ventanas): sin imagen que lo confirme, entre dos "
+                  f"trozos que van igual; va como ellos ({(nL[i] - L[i]) * 1000:+.0f} ms)")
+                avisos.append(f"{mmss(ini[i])}-{mmss(fin[i])} del doblaje: corregido con la imagen (el contraste, con "
+                              f"{v} ventanas, lo apartaba {abs(nL[i] - L[i]) * 1000:.0f} ms de los trozos de al lado); "
+                              "conviene escucharlo")
+                continue
+        p(f"  {mmss(ini[i])}-{mmss(fin[i])} del doblaje ({v} ventanas): sin imagen que lo confirme; se queda así")
+        avisos.append(f"{mmss(ini[i])}-{mmss(fin[i])} del doblaje: el castellano se ha movido con poca medida ({v} "
+                      "ventanas) y sin imagen que lo confirme; conviene escucharlo")
+    # los cortes junto a lo que ha cambiado que ya no mueven nada (los dos lados, al mismo desfase), fuera
+    cambiados = {i for i in range(len(L)) if nL[i] != L[i]}
+    for i in range(len(cortes) - 1, -1, -1):
+        if (i in cambiados or i + 1 in cambiados) and abs(nL[i + 1] - nL[i]) < 0.002:
+            del cortes[i]
+            del nL[i + 1]
+    vivos = {round(cc["c"], 3) for cc in cortes}
+    contraste["dudas"] = [x for x in contraste.get("dudas", []) if round(x[2], 3) in vivos]
+    return nL, cortes, fijos, avisos
+
+
 # Correcciones a mano, para lo que la medida no puede ver: un desfase entre la imagen y el sonido del propio archivo del
 # doblaje (Ninja Sasuke 2: el compañero del usuario lo oía 100 ms tarde en todo el episodio) o un trozo que le falta y
 # luego le sobra en medio de un destello, donde los cambios de plano encajan con cualquier desfase (los 0,7 s de 15:44)
-RE_CORRECCION = re.compile(r"^\s*(?:(\d+)[:.](\d\d(?:,\d+)?)\s*-\s*(\d+)[:.](\d\d(?:,\d+)?)\s+)?([+-]?\d+)\s*(?:ms)?\s*$")
+# (las décimas, con coma o, tras los dos puntos, también con punto: «0:32.3»; «1.42» sigue siendo 1 min 42 s)
+RE_CORRECCION = re.compile(r"^\s*(?:(\d+)(?::(\d\d(?:[.,]\d+)?)|\.(\d\d(?:,\d+)?))\s*-\s*"
+                           r"(\d+)(?::(\d\d(?:[.,]\d+)?)|\.(\d\d(?:,\d+)?))\s+)?([+-]?\d+)\s*(?:ms)?\s*$")
 
 
 def leer_correcciones(texto):
@@ -7976,23 +8121,27 @@ def leer_correcciones(texto):
         m = RE_CORRECCION.match(parte)
         if not m:
             raise ValueError(f"no se entiende «{parte.strip()}» (ejemplos: «-100» o «15:44-16:09 +700»)")
-        d = int(m[5]) / 1000
+        d = int(m[7]) / 1000
         if m[1] is None:
             out.append((None, None, d))
             continue
-        a, b = (int(mm) * 60 + float(ss.replace(",", ".")) for mm, ss in ((m[1], m[2]), (m[3], m[4])))
+        a, b = (int(mm) * 60 + float(ss.replace(",", ".")) for mm, ss in ((m[1], m[2] or m[3]), (m[4], m[5] or m[6])))
         if b <= a:
             raise ValueError(f"en «{parte.strip()}» el final va antes del principio")
         out.append((a, b, d))
     return out
 
 
-def aplicar_correcciones(correcciones, L, cortes, db, dur, p, curva=None):
+def aplicar_correcciones(correcciones, L, cortes, db, dur, p, curva=None, escala=1.0):
     """Las correcciones de leer_correcciones sobre los tramos ya medidos (L, cortes; los tiempos del resultado sin el
     retraso del original). Lo de todo el episodio se suma a todos los tramos; lo de un trozo pone un corte a cada lado
     (en el silencio más cercano, ±1 s, o en uno que ya haya a menos de 0,3 s) y se suma a los tramos de en medio.
+    escala (escala_final): las correcciones vienen con los tiempos y los ms del vídeo final; el montaje va a 1/escala.
     Devuelve (L, cortes)."""
     L, cortes = list(L), list(cortes)
+    escala = float(escala or 1.0)
+    correcciones = [(None if a is None else a / escala, None if b is None else b / escala, d / escala, a, b, d)
+                    for a, b, d in correcciones]
     desf = lambda t, i: L[i] + (float(deriva_en(t, curva)) if curva is not None else 0.0)
 
     def a_doblaje(T):
@@ -8023,10 +8172,10 @@ def aplicar_correcciones(correcciones, L, cortes, db, dur, p, curva=None):
         L.insert(j + 1, L[j])
         return c["c"]
 
-    for T0, T1, d in correcciones:
+    for T0, T1, d, V0, V1, dv in correcciones:
         if T0 is None:
             L = [x + d for x in L]
-            p(f"Corrección a mano: {d * 1000:+.0f} ms en todo el doblaje")
+            p(f"Corrección a mano: {dv * 1000:+.0f} ms en todo el doblaje")
             continue
         c0 = partir(a_doblaje(T0))
         c1 = partir(a_doblaje(T1))
@@ -8034,8 +8183,8 @@ def aplicar_correcciones(correcciones, L, cortes, db, dur, p, curva=None):
         for i in range(len(L)):
             if bordes[i] >= c0 - 1e-6 and bordes[i + 1] <= c1 + 1e-6:
                 L[i] += d
-        p(f"Corrección a mano: {d * 1000:+.0f} ms de {mmss(T0)} a {mmss(T1)} del resultado (doblaje "
-          f"{mmss(c0)}-{mmss(c1)})")
+        p(f"Corrección a mano: {dv * 1000:+.0f} ms de {mmss(V0)} a {mmss(V1)} del "
+          + ("vídeo final" if escala != 1 else "resultado") + f" (doblaje {mmss(c0)}-{mmss(c1)})")
     return L, cortes
 
 
@@ -12536,6 +12685,9 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     entre_video = {}        # saltos que ha puesto la imagen donde el audio no encontraba nada: se cortan entre cortes
     avisos_imagen = avisos_v if video else []   # donde la imagen no coincide con lo medido (doble medida o revisión)
     doble = not video and medir != "audio" and pista_video(es_path) is not None and pista_video(en_path) is not None
+    # (los cambios de plano leídos y a qué velocidad, o si no se han leído porque la guía encajaba en todo: los pide
+    # después el contraste para confirmar lo que corrija con pocas ventanas; arbitrar_con_imagen)
+    imagen_saltada, cv_leidos = False, None
     if doble and st_guia is not None:
         # con una guía que encaja en todo el episodio la imagen no tiene trozos que medir (los huecos del audio) y no
         # puede corregir al audio, que es más preciso (redondea al fotograma); leer los dos vídeos era más de la mitad
@@ -12544,7 +12696,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         if cubierto >= GUIA_SIN_IMAGEN and not huecos_audio(pts, dur_es):
             p(f"Comprobación con la imagen: no hace falta (la guía encaja en el {cubierto:.0%} del episodio, sin "
               f"trozos de {MIN_HUECO_AUDIO:.0f} s sin coincidencias); no se leen los vídeos")
-            doble = False
+            doble, imagen_saltada = False, True
     if doble:
         # doble medida: también con la imagen. Mide los trozos donde el audio no encuentra nada y comprueba el resto,
         # con los cambios de plano y con el contenido de la imagen (revisar_con_imagen, como al medir con la imagen:
@@ -12554,6 +12706,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
             mini = (os.path.join(tmp_mini, "doblaje.gris"), os.path.join(tmp_mini, "original.gris"))
             cv = cortes_de_los_dos(es_path, en_path, st_es, st_en, vel or Fraction(1), p, decodificar, mini)
             if cv is not None:
+                cv_leidos = (cv, vel or Fraction(1))
                 segs = [sg[:2] + [Li] for sg, Li in zip(segs, L)]
                 segs, entre_video = completar_con_video(segs, k, pts, dur_es, p, cv)
                 avisos_imagen, c_img, niveles_img = comprobar_con_imagen(segs, k, pts, cv, p)
@@ -12725,6 +12878,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     L_medido, cortes_medidos = list(L), list(cortes)       # para comprobarlo con la imagen, que no ve lo de a mano
     # con guía: ¿la pista doblada va de verdad a la par de ella? Se contrasta con el original (contrastar_doblada)
     contraste = y8 = x_contraste = None     # x_contraste: la pista doblada en mono a AR con que se ha contrastado
+    fijos_img = []          # trozos (s del doblaje) que ha colocado la imagen (arbitrar_con_imagen)
     L_base, cortes_base = list(L), list(cortes)             # (las demás pistas dobladas se contrastan desde lo medido)
     ref_contraste, estricto = "la guía", False
     avisos_contraste = []
@@ -12754,6 +12908,22 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         L, cortes, contraste = contrastar_doblada(x_contraste, y8, L, cortes, dur_es, dame_db, con_envolvente)
         for linea in texto_contraste(contraste):
             p(linea)
+        if contraste["estado"] == "corregido" and st_guia is not None and medir != "audio" and \
+                any(x[3] < CONTRASTE_FIRME and abs(x[2]) >= CONTRASTE_MIN for x in contraste["partes"]) and \
+                (cv_leidos is not None or (imagen_saltada and pista_video(es_path) is not None
+                                           and pista_video(en_path) is not None)):
+            # lo corregido con pocas ventanas, frente a la imagen del doblaje (arbitrar_con_imagen); los cambios de
+            # plano del original, a la velocidad final (si ya se leyeron, con la de entonces)
+            if cv_leidos is not None:
+                (tm_a, sm_a, te_a, se_a), vel_a = cv_leidos
+                cv_a = (tm_a, sm_a, te_a * float(vel_a) / float(vel), se_a)
+            else:
+                p("Contraste con la imagen: lo corregido con pocas ventanas se comprueba con la imagen del doblaje")
+                cv_a = cortes_de_los_dos(es_path, en_path, st_es, st_en, vel, p, decodificar)
+            if cv_a is not None:
+                L, cortes, fijos_img, av_img = arbitrar_con_imagen(L, cortes, contraste, dur_es, cv_a, p)
+                avisos_contraste += av_img
+            cv_a = None
         if contraste["estado"] == "corregido":
             ds = [abs(x[2]) for x in contraste["partes"]]
             avisos_contraste.append(f"el castellano no iba a la par de la guía dentro del doblaje (hasta {max(ds) * 1000:.0f}"
@@ -12763,8 +12933,9 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
             avisos_contraste.append("no se ha podido comprobar que el castellano vaya a la par de la guía dentro del "
                                     "doblaje (se parece demasiado poco al original): se ha dado por hecho")
         if contraste["estado"] != "sin_medida":
-            # (lo que el contraste ha dejado desplazado, se ve montándolo: repasar_contraste)
-            L, lineas_rep = repasar_contraste(x_contraste, y8, L, cortes, en_len, con_envolvente)
+            # (lo que el contraste ha dejado desplazado, se ve montándolo: repasar_contraste; lo que ha colocado la
+            # imagen, no)
+            L, lineas_rep = repasar_contraste(x_contraste, y8, L, cortes, en_len, con_envolvente, fijos_img)
             for linea in lineas_rep:
                 p(linea)
         CRONO["contraste"] = time.time() - t_c
@@ -12905,7 +13076,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
             es = cargar_es()
             db = niveles_db(es, fs)
         L, cortes = aplicar_correcciones(leer_correcciones(correcciones) if isinstance(correcciones, str)
-                                         else correcciones, L, cortes, db, dur_es, p, curva)
+                                         else correcciones, L, cortes, db, dur_es, p, curva, escala_final())
     # los rodeos de desfase con la voz seguida, sin cortar (excursiones_con_voz; no con correcciones a mano: mandan ellas)
     if curva is None and len(cortes) >= 2 and not correcciones:
         if es is None:
@@ -13247,8 +13418,12 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     for i, (n, med) in enumerate(v["por_seg"]):
         if med is not None and n >= 3 and abs(med) > residuo_max:
             avisos.append(f"tramo {i + 1} ({mmss(lugar_v[i][0])}-{mmss(lugar_v[i][1])}): desfase residual {med:+.0f} ms")
-    for (n, med), (a0, a1) in zip(vc["por_seg"] if vc else [], vc["coloc"] if vc else []):
-        # (positivo: en el original suena más tarde, así que el castellano va adelantado)
+    for i_c, ((n, med), (a0, a1)) in enumerate(zip(vc["por_seg"] if vc else [], vc["coloc"] if vc else [])):
+        # (positivo: en el original suena más tarde, así que el castellano va adelantado; lo que ha colocado la imagen
+        # porque el sonido medía poco, no: eso mismo es lo que dice aquí, y ya tiene su aviso)
+        centro_c = (a0 + a1) / 2 - L[i_c] if i_c < len(L) else None
+        if centro_c is not None and any(f0 <= centro_c <= f1 for f0, f1 in fijos_img):
+            continue
         if med is not None and n >= 3 and abs(med) > residuo_max:
             avisos.append(f"{mmss(a0)}-{mmss(a1)}: el castellano queda {abs(med):.0f} ms "
                           f"{'adelantado' if med > 0 else 'tarde'} del original (desfase residual, contrastado con él)")
@@ -13319,7 +13494,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         p(f"    · {'[revisar] ' if marca(a_) and not a_.startswith('[revisar] ') else ''}{a_}")
     p("Avisos: " + ("ninguno" if not avisos else ""))
     for a_ in ordenados:
-        p(f"  - {'[revisar] ' if marca(a_) else ''}{aviso_claro(a_.removeprefix('[revisar] '), mapa)}")
+        p(f"  - {'[revisar] ' if marca(a_) else ''}{aviso_claro(a_.removeprefix('[revisar] '), mapa, escala_final())}")
     p(f"Tiempo: {texto_tiempo(time.time() - t_inicio)}")
     out = es = None                 # una película 5.1 son varios GB por pista: de una en una
     if tmp:
@@ -13349,7 +13524,8 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
                     if correcciones:
                         L_s, cortes_s = aplicar_correcciones(leer_correcciones(correcciones)
                                                              if isinstance(correcciones, str) else correcciones,
-                                                             L_s, cortes_s, db_s, dur_es, lambda *a, **kw: None, curva)
+                                                             L_s, cortes_s, db_s, dur_es, lambda *a, **kw: None, curva,
+                                                             escala_final())
                     x_s = db_s = None
                 br, cambio_canales = sincronizar_otra_pista(es_path, s, st_es, en_path, st_en, k, L_s, cortes_s, en_len,
                                                     pre_s, rellenar_original, ruta, vel, intacto and len(L_s) == 1,
@@ -13814,6 +13990,10 @@ def puntos_a_revisar(informe):
     except OSError:
         return []
     mapa = next((json.loads(x[6:]) for x in reversed(lineas) if x.startswith("Mapa: ")), None)
+    # (con la referencia fija, el mapa ya es el del vídeo final, pero lo que el informe da «del resultado» es del montaje,
+    # al ritmo del doblaje: se lleva al vídeo final con su velocidad; escala_final)
+    esc = (float(Fraction(*mapa["velocidad_doblaje"])) if mapa and mapa.get("referencia_fija")
+           and mapa.get("velocidad_doblaje") else 1.0)
     # (desde la 1.4.26 los avisos con sus datos van en «Detalle de los avisos:», y «Avisos:» en palabras sencillas;
     # en un informe de antes, la lista de siempre)
     detalle = [n for n, x in enumerate(lineas) if x.startswith("Detalle de los avisos:")]
@@ -13833,13 +14013,13 @@ def puntos_a_revisar(informe):
         texto = re.sub(r"[,;] conviene (escucharlo|escuchar las uniones|comprobarlo)$", "", cuerpo)
         m = re.match(rf"relleno {t_}-{t_}: ([\d.]+) s con el audio original", cuerpo)    # (s del resultado)
         if m:
-            o0, o1, que = _seg(m[1]), _seg(m[2]), f"relleno de {m[3].replace('.', ',')} s con el audio original"
+            o0, o1, que = _seg(m[1]) * esc, _seg(m[2]) * esc, f"relleno de {m[3].replace('.', ',')} s con el audio original"
             puntos += ([(o0, o1, que, revisar)] if o1 - o0 <= REVISAR_RELLENO else
                        [(o0, o0, "principio del " + que, revisar), (o1, o1, "final del " + que, revisar)])
             continue
         m = re.match(rf"(?:unión|relleno) {t_}: ", cuerpo) or re.match(rf"{t_}-{t_}: el castellano queda", cuerpo)
         if m:                                                    # (s del resultado)
-            puntos.append((_seg(m[1]), _seg(m[1]), texto, revisar))
+            puntos.append((_seg(m[1]) * esc, _seg(m[1]) * esc, texto, revisar))
             continue
         m = re.match(rf"corte {t_}: (.*)", texto)                # (s del doblaje)
         if m:
@@ -13978,11 +14158,20 @@ def _con_referencia_fija(funcion):
                      + str(factor) + ".")
             informe = os.path.splitext(salida)[0] + "_informe.txt"
             with open(informe, encoding="utf-8") as f:
-                lineas = [x for x in f.read().splitlines() if not x.startswith(("Mapa: ", MARCA_REFERENCIA))]
-            lineas += [marca, "Mapa: " + json.dumps(nuevo)]
+                lineas = [x for x in f.read().splitlines()
+                          if not x.startswith(("Mapa: ", MARCA_REFERENCIA, MARCA_TIEMPOS))]
+            # (lo que el informe da «del resultado» es del montaje, al ritmo del doblaje; lo de «Avisos:» y la lista para
+            # VLC ya va con los minutos del vídeo final: escala_final)
+            nota = (MARCA_TIEMPOS + "los «del resultado» de las líneas de la medida son los del montaje; en el vídeo final "
+                    f"van por {float(factor):.4f} (un {abs(float(factor) - 1) * 100:.2f} % "
+                    + ("más tarde" if factor > 1 else "antes") + "). Los de «Avisos:» y la lista para VLC ya son los del "
+                    "vídeo final.").replace(".", ",", 2) if factor != 1 else None
+            lineas += [marca] + ([nota] if nota else []) + ["Mapa: " + json.dumps(nuevo)]
             with open(informe, "w", encoding="utf-8") as f:
                 f.write("\n".join(lineas) + "\n")
             print(marca, flush=True)
+            if nota:
+                print(nota, flush=True)
             print("Mapa: " + json.dumps(nuevo), flush=True)
             return resultado
         finally:

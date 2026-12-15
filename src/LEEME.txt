@@ -102,6 +102,10 @@ explica qué hace.)
    codificación; con PAL (un 4 %), también cambia su tono, como en una emisión PAL. Sirve también
    para juntar en una RAW dos doblajes de archivos distintos: se hace el primero con esto marcado y
    el .mkv que sale se usa como RAW del segundo. (Idea y código de un compañero.)
+   Desde la 1.4.31, con esto marcado y otra velocidad, los minutos de "Avisos:", de la lista para
+   VLC y de las correcciones a mano son los del vídeo final (antes iban al ritmo del doblaje: con un
+   PAL, al final de un episodio casi 2 minutos antes). Los "del resultado" de las líneas de la
+   medida del informe siguen siendo los del montaje; el informe lo dice ("Tiempos del resultado:").
 4. Mira primero los avisos "REVISAR" (algo puede estar mal); los demás puntos en naranja conviene
    escucharlos. Para no tener que buscarlos, junto al .mkv (o al audio, si no se muxea) queda
    "... - revisar.xspf": una lista para VLC con un trozo por cada punto (de 4 s antes a 8 s
@@ -286,6 +290,8 @@ coma. Por ejemplo:
 silencio más cercano y los subtítulos siguen la corrección; el informe las lista. Para aplicarlas,
 vuelve a procesar el episodio con "Sobrescribir" marcado (cambia el nombre del .mkv que ya tengas o
 bórralo antes: el programa no lo sobrescribe). Desde la línea de comandos: --correcciones "...".
+Las décimas, con coma o con punto (15:44,5 o 15:44.5). Con "Mantener el vídeo de la RAW fijo" y un
+doblaje a otra velocidad, los tiempos y los milisegundos son los del vídeo final (desde la 1.4.31).
 
 CANALES IZQUIERDO Y DERECHO CAMBIADOS
 Si uno de los dos archivos trae los canales izquierdo y derecho al revés, el programa lo detecta
@@ -471,9 +477,22 @@ Desde la 1.4.30:
   el corte justo donde salta el castellano (si no, esos 0,68 s se oían dos veces). El corte sale en la
   lista como "donde el castellano salta dentro del doblaje".
 - Antes de montar, el castellano ya corregido se monta a 8 kHz y se vuelve a comprobar con el original.
-  Si algún tramo sigue desplazado más de 25 ms (con 3 ventanas o más), se lleva donde dicen y se queda
+  Si algún tramo sigue desplazado más de 25 ms (con 8 ventanas o más; 3 hasta la 1.4.30), se lleva donde dicen y se queda
   así solo si al volver a comprobarlo queda mejor ("Repaso del contraste: ..."). En otro Hulk, tres
   trozos corregidos con 1-4 ventanas se habían movido al revés y quedaban 127-158 ms desplazados.
+Desde la 1.4.31, lo que el contraste corrige con pocas ventanas (menos de 8) lo confirma la imagen
+del doblaje; si la guía encajaba en todo y los vídeos no se habían leído, se leen entonces
+("Contraste con la imagen: ..."). Primero se mira cuánto se aparta la imagen del doblaje de su propio
+sonido donde el contraste mide firme, y eso se descuenta. Un trozo corregido con pocas ventanas y con
+4 cambios de plano o más va donde lo pone la imagen si ella lo pone a más de 60 ms; sin imagen, si va
+suelto entre dos trozos que van igual (y se aparta 100 ms o más de ellos), va como ellos; si no, se
+queda y se avisa para escucharlo. Lo corregido con 8 ventanas o más no se toca: es una medida de
+verdad del sonido (en los AVI "DVD+DVB" el castellano de la tele va puesto a mano sobre el vídeo del
+DVD, y no siempre igual). En dos episodios de El increíble Hulk, trozos corregidos con 1-7 ventanas
+quedaban de 100 a 440 ms desplazados de la imagen, y se oía.
+El aviso de que el castellano no iba a la par dice ahora lo que es: que el castellano y la versión
+original que trae el archivo no van a la par entre ellos (no que el castellano vaya mal con su
+imagen, que puede ir bien).
 
 Si el doblaje se mezcló con otra música u otras risas y su audio no se parece al original,
 pero los dos archivos son vídeos, el programa mide solo con los cambios de plano de la imagen
