@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.31'
+VERSION = '1.4.32'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -2761,6 +2761,78 @@ def pruebas_sueltas(carpeta=CARPETA):
     out.append(("contraste_con_la_imagen", "con guía, lo que el contraste corrige con pocas ventanas lo confirma la "
                 "imagen del doblaje (descontado lo que se aparta de su sonido): si lo contradice, va donde ella; sin "
                 "imagen, un trozo suelto entre dos iguales va como ellos; lo firme no se toca", fallos))
+    # (1.4.32; El increíble Hulk 3x09: ningún trozo del contraste llegaba a 8 ventanas, la imagen no se podía calibrar y
+    # nada lo comprobaba ni lo avisaba) sin trozos firmes, la imagen se calibra con todas las ventanas buenas juntas; si
+    # ni así, se avisa de lo movido con poca medida. Episodio fabricado de 600 s, cambios de plano cada 2,5 s y la imagen
+    # 50 ms desplazada de su sonido
+    fallos = []
+
+    def sin_firmes(nombre_s, partes_s, L_s, cortes_s, ventanas_s, castellano, esperado, fijos_esp=0, aviso_esp=None,
+                   lineas_esp=(), planos=True):
+        lineas = []
+        try:
+            tm_s = np.arange(1.0, 600.0, 2.5) if planos else np.array([50.0, 300.0])
+            cambios_s = (tm_s, np.ones(len(tm_s)), tm_s + castellano + 0.05, np.ones(len(tm_s)))
+            cortes_d = [dict(c=c, q0=c - 0.1, q1=c + 0.1, suelo=-60.0) for c in cortes_s]
+            con = dict(estado="corregido", partes=partes_s, dudas=[], ventanas=ventanas_s)
+            nL, nc, fijos_s, av_s = sd.arbitrar_con_imagen(list(L_s), cortes_d, con, 600.0, cambios_s,
+                                                           lambda *a, **k: lineas.append(" ".join(map(str, a))))
+            ini_s, fin_s = sd.limites(nc, nL, 600.0)
+            nivel = lambda t: next(l_ for l_, a_, b_ in zip(nL, ini_s, fin_s) if a_ <= t < b_)
+            for t, e in esperado:
+                if abs(nivel(t) - e) > 0.003:
+                    fallos.append(f"{nombre_s}: a los {t:.0f} s va a {nivel(t):.3f} (se esperaba {e:.3f})")
+            if len(fijos_s) != fijos_esp:
+                fallos.append(f"{nombre_s}: {len(fijos_s)} trozos colocados con la imagen (se esperaban {fijos_esp})")
+            if aviso_esp and not any(aviso_esp in a for a in av_s):
+                fallos.append(f"{nombre_s}: sin el aviso «{aviso_esp}» ({av_s})")
+            if not aviso_esp and av_s:
+                fallos.append(f"{nombre_s}: avisos que no tocan ({av_s})")
+            for le in lineas_esp:
+                if sum(le in x for x in lineas) < lineas_esp.count(le):
+                    fallos.append(f"{nombre_s}: el informe no dice «{le}» ({lineas})")
+                    break
+        except Exception as e:
+            fallos.append(f"{nombre_s}: revienta ({type(e).__name__}: {e})")
+
+    # un trozo, 300 ms fuera por un pico falso de 2 ventanas; las otras 8, a 20 ms de donde está: vuelve con los demás
+    sin_firmes("ningún trozo firme y uno se va 300 ms", [(0.0, 100.0, 0.02, 3, ""), (100.0, 130.0, 0.32, 2, ""),
+                                                         (130.0, 300.0, 0.02, 3, ""), (300.0, 600.0, 0.02, 2, "")],
+               [1.02, 1.32, 1.02, 1.02], [100.0, 130.0, 300.0],
+               [(t, 1.02) for t in (20.0, 50.0, 80.0, 150.0, 200.0, 250.0, 350.0, 450.0)] + [(115.0, 1.32), (120.0, 1.32)],
+               1.0, [(115.0, 1.02), (50.0, 1.02), (400.0, 1.02)], fijos_esp=1, aviso_esp="corregido con la imagen")
+    # como el Hulk 3x09: el castellano a -65 ms de su guía, partido en -69 y -38 con 2 ventanas cada trozo (10 buenas,
+    # de -32 a -107): la imagen, calibrada con todas, confirma los dos trozos; nada se mueve ni se avisa
+    picos_09 = [(30.0, -68.6), (60.0, -68.6), (120.0, -61.8), (200.0, -103.9), (320.0, -107.0), (340.0, -107.0),
+                (420.0, -42.7), (500.0, -32.0), (520.0, -38.5), (540.0, -38.1)]
+    sin_firmes("ningún trozo firme y la imagen los confirma (Hulk 3x09)",
+               [(0.0, 300.0, -0.069, 2, ""), (300.0, 600.0, -0.038, 2, "")], [0.931, 0.962], [300.0],
+               [(t, 1.0 + d / 1000) for t, d in picos_09], 0.935, [(100.0, 0.931), (400.0, 0.962)],
+               lineas_esp=("la imagen lo confirma", "la imagen lo confirma"))
+    # 4 ventanas buenas: ni así se sabe cuánto se aparta la imagen; queda como estaba, con aviso (uno para los dos trozos)
+    sin_firmes("ningún trozo firme y solo 4 ventanas", [(0.0, 300.0, -0.069, 2, ""), (300.0, 600.0, -0.038, 2, "")],
+               [0.931, 0.962], [300.0], [(t, 1.0 + d / 1000) for t, d in picos_09[:2] + picos_09[-2:]], 0.935,
+               [(100.0, 0.931), (400.0, 0.962)], aviso_esp="0:00.00-10:00.00 del doblaje: el castellano se ha movido "
+                                                            "con poca medida (4 ventanas)")
+    sin_firmes("sin cambios de plano con que comprobarlo", [(0.0, 300.0, -0.069, 2, ""), (300.0, 600.0, -0.038, 2, "")],
+               [0.931, 0.962], [300.0], [(t, 1.0 + d / 1000) for t, d in picos_09], 0.935,
+               [(100.0, 0.931), (400.0, 0.962)], aviso_esp="se ha movido con poca medida", planos=False)
+    # el aviso, sin imagen (un doblaje sin vídeo): lo seguido, junto; lo que no se ha movido y lo firme, sin aviso; y en
+    # Avisos, en palabras sencillas
+    try:
+        av_p = sd.avisos_poca_medida([(0.0, 100.0, 0.02, 3, ""), (100.0, 130.0, 0.0, 0, ""),
+                                      (130.0, 200.0, 0.05, 0, "vecino"), (200.0, 300.0, 0.04, 1, ""),
+                                      (300.0, 600.0, 0.04, 12, "")])
+        if len(av_p) != 2 or "0:00.00-1:40.00 del doblaje" not in av_p[0] or "(3 ventanas)" not in av_p[0] or \
+                "2:10.00-5:00.00 del doblaje" not in av_p[1] or "(1 ventana)" not in av_p[1]:
+            fallos.append(f"sin imagen: los avisos de lo movido con poca medida salen mal ({av_p})")
+        elif "aquí el castellano se ha movido con poca medida" not in sd.aviso_claro(av_p[0]):
+            fallos.append(f"sin imagen: en Avisos no sale en palabras sencillas ({sd.aviso_claro(av_p[0])})")
+    except Exception as e:
+        fallos.append(f"sin imagen: revienta ({type(e).__name__}: {e})")
+    out.append(("contraste_sin_trozos_firmes", "con guía y ningún trozo del contraste firme, la imagen se calibra con "
+                "todas sus ventanas buenas juntas (lo que se va, vuelve; lo que confirma, se queda); si no se puede, o "
+                "sin imagen, se avisa de lo movido con poca medida", fallos))
     # (1.4.24; El increíble Hulk 1x02: dos frases 8 s antes y, donde se dicen, silencio, sin que nada avisara)
     # voz_contra_voz con las voces fabricadas de un episodio de 120 s: frases cada 6 s, el castellano 0,2-0,3 s más
     # tarde y más largo o más corto (lo normal en un doblaje): nada; una frase 8 s antes: descolocada; una que el

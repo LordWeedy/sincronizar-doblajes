@@ -490,6 +490,12 @@ queda y se avisa para escucharlo. Lo corregido con 8 ventanas o más no se toca:
 verdad del sonido (en los AVI "DVD+DVB" el castellano de la tele va puesto a mano sobre el vídeo del
 DVD, y no siempre igual). En dos episodios de El increíble Hulk, trozos corregidos con 1-7 ventanas
 quedaban de 100 a 440 ms desplazados de la imagen, y se oía.
+Desde la 1.4.32, si ningún trozo llega a 8 ventanas, lo que se aparta la imagen de su sonido se
+saca de todas las ventanas buenas juntas (8 o más, con cambios de plano en su tramo), y con eso
+se comprueba cada trozo igual. Si ni así se puede (o el doblaje no tiene vídeo, o se mide solo con
+el audio), lo movido con pocas ventanas sale en "Avisos:" para escucharlo. En El increíble Hulk
+3x09, diez ventanas de -32 a -107 ms partían el episodio en -69 y -38 ms sin que nada lo
+comprobara ni lo avisara.
 El aviso de que el castellano no iba a la par dice ahora lo que es: que el castellano y la versión
 original que trae el archivo no van a la par entre ellos (no que el castellano vaya mal con su
 imagen, que puede ir bien).

@@ -54,7 +54,7 @@ from scipy import fft as sp_fft
 import limpiar_vhs
 import forzados_vo
 
-VERSION = '1.4.31'
+VERSION = '1.4.32'
 
 
 def _version_programa():
@@ -7856,8 +7856,12 @@ def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto
             unidas[-1] = (u[0], pt[1], pt[2], u[3] + pt[3], u[4] if u[4] == pt[4] else "")
         else:
             unidas.append(pt)
+    # las ventanas buenas, cada una con donde pone ella el castellano (sin las de los trozos desplazados lejos, que
+    # se han medido cerca): sin trozos firmes, con ellas juntas se calibra la imagen (arbitrar_con_imagen)
+    buenas_v = [(centro(w), ventanas[w][1] + float(picos[w]) / 1000) for w in range(len(ventanas))
+                if buenas[w] and np.isfinite(picos[w]) and not trozos[de_ventana[w]].get("lejos")]
     return nL, nc, dict(estado="corregido", n=n, mediana=mediana, partes=unidas, nuevos=nuevos, dudas=dudas,
-                        apoyos=apoyos)
+                        apoyos=apoyos, ventanas=buenas_v)
 
 
 def avisos_dudas(inf, de="del castellano"):
@@ -7991,8 +7995,9 @@ def repasar_contraste(x, y, L, cortes, en_len, envolvente=False, fijos=()):
 # (15-12-2026): los primeros 5 minutos, corregidos con 3-5 ventanas, quedaban 140-280 ms tarde de la imagen, y 45:28-46:08
 # (4 ventanas) 185 ms adelantado, y el usuario lo oyó; en el 3x13, seis trozos de 1-7 ventanas se iban 100-440 ms, cuando
 # la imagen del doblaje iba seguida. Ahora lo corregido con pocas ventanas se confirma con la imagen del doblaje
-# (descontado lo que su imagen se aparta de su sonido donde el contraste mide firme): si la imagen lo contradice, va
-# donde ella; sin imagen, un trozo suelto entre dos que van igual va como ellos.
+# (descontado lo que su imagen se aparta de su sonido donde el contraste mide firme; sin trozos firmes, según todas sus
+# ventanas buenas juntas, 1.4.32): si la imagen lo contradice, va donde ella; sin imagen, un trozo suelto entre dos que
+# van igual va como ellos; lo que nada puede comprobar, se avisa.
 CONTRASTE_FIRME = 8          # ventanas buenas desde las que lo que mide el contraste no lo discute la imagen
 IMAGEN_CORTES_TROZO = 4      # cambios de plano que tienen que encajar en un trozo para que su imagen decida
 IMAGEN_BUSCA = 0.7           # s alrededor de donde lo pone el contraste en que se busca el cambio de plano del original
@@ -8000,6 +8005,23 @@ IMAGEN_TOLERANCIA = 0.06     # s: lo que diga la imagen a menos de esto de lo co
 CORTES_CALIBRAR = 10         # cambios de plano en trozos firmes para saber cuánto se aparta la imagen de su sonido
 ISLA_MIN = 0.10              # s: un trozo sin imagen que se aparta esto de sus dos vecinos...
 ISLA_VECINOS = 0.04          # s: ...que no se apartan entre sí más que esto, va como ellos
+
+
+def avisos_poca_medida(partes, de="el castellano"):
+    """Avisos de lo que el contraste ha movido con menos de CONTRASTE_FIRME ventanas sin que nada lo haya podido
+    comprobar (sin imagen, o sin con qué calibrarla): partes de contrastar_doblada; las seguidas, en un solo aviso. Sin
+    ellos, en Avisos solo salía que el castellano se había colocado con su propio sonido (1.4.32). de: «la pista 3...»."""
+    grupos = []
+    for a, b, d, nv, *_ in partes:
+        if nv >= CONTRASTE_FIRME or abs(d) < CONTRASTE_MIN:
+            continue
+        if grupos and abs(grupos[-1][1] - a) < 1e-6:
+            grupos[-1][1:] = [b, grupos[-1][2] + nv]
+        else:
+            grupos.append([a, b, nv])
+    return [f"{mmss(a)}-{mmss(b)} del doblaje: {de} se ha movido con poca medida ("
+            + (f"{v} ventana{'s' if v != 1 else ''}" if v else "sin ventanas propias")
+            + ") y sin imagen que lo confirme; conviene escucharlo" for a, b, v in grupos]
 
 
 def arbitrar_con_imagen(L, cortes, contraste, dur, cambios, p):
@@ -8018,7 +8040,7 @@ def arbitrar_con_imagen(L, cortes, contraste, dur, cambios, p):
     avisos, fijos = [], []
     if len(ref) < 5 or len(dob) < 5 or not partes:
         p("Contraste con la imagen: no hay bastantes cambios de plano para comprobarlo")
-        return L, cortes, fijos, avisos
+        return L, cortes, fijos, avisos_poca_medida(partes)
 
     def parte(i):
         t = (ini[i] + fin[i]) / 2
@@ -8044,14 +8066,27 @@ def arbitrar_con_imagen(L, cortes, contraste, dur, cambios, p):
     if not any(debil):
         return L, cortes, fijos, avisos
     offs = [o - L[i] for i in range(len(L)) if firme[i] for o in por_seg[i]]
-    if len(offs) < CORTES_CALIBRAR:
-        p(f"Contraste con la imagen: solo {len(offs)} cambios de plano donde el contraste mide firme; no se puede saber "
-          "cuánto se aparta la imagen de su sonido y no se comprueba")
-        return L, cortes, fijos, avisos
-    c = float(np.median(offs))
+    if len(offs) >= CORTES_CALIBRAR:
+        c = float(np.median(offs))
+        como = f"donde el contraste mide firme; {len(offs)} cambios de plano"
+    else:
+        # sin trozos firmes (o sin cambios de plano en ellos), con todas las ventanas buenas del contraste juntas, cada
+        # una frente a la imagen de su tramo: lo que no dice ningún trozo por sí solo, lo dicen entre todas (El increíble
+        # Hulk 3x09: 10 ventanas buenas, de -32 a -107 ms, partían el episodio en -69 y -38 ms con un corte en el 37:43
+        # donde la imagen no salta, y nada lo comprobaba ni avisaba)
+        cs = []
+        for t, donde in contraste.get("ventanas", []):
+            i = next((j for j in range(len(L)) if ini[j] <= t < fin[j]), None)
+            if i is not None and len(por_seg[i]) >= IMAGEN_CORTES_TROZO:
+                cs.append(float(np.median(por_seg[i])) - donde)
+        if len(cs) < CONTRASTE_FIRME:
+            p(f"Contraste con la imagen: ningún trozo mide firme y solo {len(cs)} ventanas buenas tienen cambios de plano "
+              "en su tramo; no se puede saber cuánto se aparta la imagen de su sonido y no se comprueba")
+            return L, cortes, fijos, avisos_poca_medida(partes)
+        c = float(np.median(cs))
+        como = f"con las {len(cs)} ventanas buenas del contraste juntas, que ningún trozo mide firme"
     p(f"Contraste con la imagen: {sum(debil)} trozo(s) corregidos con menos de {CONTRASTE_FIRME} ventanas, frente a la "
-      f"imagen del doblaje (que va {c * 1000:+.0f} ms respecto a su sonido donde el contraste mide firme; "
-      f"{len(offs)} cambios de plano; se descuenta):")
+      f"imagen del doblaje (que va {c * 1000:+.0f} ms respecto a su sonido {como}; se descuenta):")
     nL = list(L)
     fiable = list(firme)            # (lo que vale de vecino para un trozo sin imagen)
     sin_imagen = []
@@ -12923,7 +12958,12 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
             if cv_a is not None:
                 L, cortes, fijos_img, av_img = arbitrar_con_imagen(L, cortes, contraste, dur_es, cv_a, p)
                 avisos_contraste += av_img
+            else:
+                avisos_contraste += avisos_poca_medida(contraste["partes"])
             cv_a = None
+        elif contraste["estado"] == "corregido":
+            # (sin imagen con que comprobarlo: un doblaje sin vídeo, o medido solo con el audio)
+            avisos_contraste += avisos_poca_medida(contraste["partes"])
         if contraste["estado"] == "corregido":
             ds = [abs(x[2]) for x in contraste["partes"]]
             avisos_contraste.append(f"el castellano no iba a la par de la guía dentro del doblaje (hasta {max(ds) * 1000:.0f}"
@@ -13519,7 +13559,9 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
                                                               con_envolvente, estricto)
                     for linea in texto_contraste(inf_s, f"de la pista {describir_pista(s)}", ref_contraste):
                         p(linea)
-                    for a_ in avisos_dudas(inf_s, f"de la pista {describir_pista(s)}"):
+                    for a_ in avisos_dudas(inf_s, f"de la pista {describir_pista(s)}") + \
+                            (avisos_poca_medida(inf_s["partes"], f"la pista {describir_pista(s)}")
+                             if inf_s["estado"] == "corregido" and not estricto else []):
                         p(f"  - {a_}")
                     if correcciones:
                         L_s, cortes_s = aplicar_correcciones(leer_correcciones(correcciones)
