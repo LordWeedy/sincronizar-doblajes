@@ -24,6 +24,7 @@ si es grande). Antes se limpiaba de una vez, con unas 3 veces el audio en la RAM
 Ninja Sasuke 2 (VHS, octubre de 2026): ruido de -47 a -58 dBFS, zumbido de +20 a +3 dB, unos 100 chasquidos por minuto.
 """
 import argparse
+import importlib
 import json
 import os
 import subprocess
@@ -31,9 +32,23 @@ import tempfile
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
-from scipy import signal, ndimage, linalg, fft as sfft
 
-VERSION = '1.4.32'
+
+class _ModuloScipy:
+    """Un módulo de scipy que se carga la primera vez que se usa algo suyo (1.4.33): el sincronizador importa este
+    archivo al cargarse, y la ventana también, aunque no limpie nada; cargar scipy le costaba segundos al abrir."""
+    def __init__(self, modulo):
+        self._modulo, self._cargado = modulo, None
+
+    def __getattr__(self, nombre):
+        if self._cargado is None:
+            self._cargado = importlib.import_module(self._modulo)
+        return getattr(self._cargado, nombre)
+
+
+signal, ndimage, linalg, sfft = (_ModuloScipy(f"scipy.{m}") for m in ("signal", "ndimage", "linalg", "fft"))
+
+VERSION = '1.4.33'
 NL = 32768              # espectro para buscar los tonos fijos: 1,35 Hz por banda
 P_AR = 40               # orden del modelo AR de los chasquidos
 BLOQUE_S = 600          # se limpia por trozos de unos 10 min: la memoria no depende de la duración

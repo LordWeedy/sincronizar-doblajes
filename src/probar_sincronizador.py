@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.32'
+VERSION = '1.4.33'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -2833,6 +2833,86 @@ def pruebas_sueltas(carpeta=CARPETA):
     out.append(("contraste_sin_trozos_firmes", "con guía y ningún trozo del contraste firme, la imagen se calibra con "
                 "todas sus ventanas buenas juntas (lo que se va, vuelve; lo que confirma, se queda); si no se puede, o "
                 "sin imagen, se avisa de lo movido con poca medida", fallos))
+    # (1.4.33, el usuario: «tarda un rato en iniciarse el programa») importar el motor (lo hace la ventana) no carga
+    # scipy, que costaba 2 s, y más de 8 con el disco frío; al usar sus funciones se carga y dan lo mismo que scipy. Y la
+    # ventana sale sin esperar a comprobar ffmpeg, ffprobe y mkvmerge (aquí, 1 s cada uno): va en otro hilo, y antes de
+    # procesar se espera a que acabe. Cada parte en un Python aparte, recién abierto, como al abrir el programa
+    fallos = []
+    aqui_sd = os.path.dirname(os.path.abspath(sd.__file__))
+    codigo_motor = r"""
+import json, sys
+import numpy as np
+import sincronizar_doblaje as sd, limpiar_vhs as lv
+pesados = ("scipy.signal", "scipy.ndimage", "scipy.linalg", "scipy.fft")
+r = {"al_importar": sorted(m for m in pesados if m in sys.modules)}
+from scipy import signal, ndimage, fft
+x = np.random.default_rng(3).standard_normal(20000)
+sos = signal.butter(4, 300, "highpass", fs=8000, output="sos")
+r["iguales"] = [bool(np.array_equal(sd.sosfiltfilt(sd.butter(4, 300, "highpass", fs=8000, output="sos"), x),
+                                    signal.sosfiltfilt(sos, x))),
+                bool(np.array_equal(sd.median_filter(x, size=41, mode="nearest"),
+                                    ndimage.median_filter(x, size=41, mode="nearest"))),
+                bool(np.allclose(sd.fftconvolve(x[:3000], x[:900]), signal.fftconvolve(x[:3000], x[:900]))),
+                bool(np.array_equal(sd.sp_fft.rfft(x), fft.rfft(x))),
+                bool(np.array_equal(lv.signal.windows.hann(64), signal.windows.hann(64)))]
+r["mediana_rota"] = sd.scipy_mediana_rota()
+print(json.dumps(r))
+"""
+    codigo_ventana = r"""
+import json, sys, threading, time
+sys.argv = ["x"]
+import Sincronizar_Doblaje_Gui as gui
+gui.actualizador = None         # (sin el actualizador: nada de registro de instancias ni comprobar versiones)
+lentos = []
+def lento(comando, *a, **k):
+    lentos.append(threading.current_thread() is threading.main_thread())
+    time.sleep(1.0)
+    return {"found": True, "path": comando, "version": f"{comando} de prueba"}
+gui.check_dependency_binary = lento
+root = gui.tk.Tk()
+root.withdraw()
+t = time.perf_counter()
+app = gui.App(root, dnd=False)
+r = {"app_s": round(time.perf_counter() - t, 2), "al_salir": sorted(app.dependency_status),
+     "resumen_al_salir": app.deps_resumen.get()}
+getattr(app, "_fin_dependencias_al_abrir", lambda: None)()   # al pulsar «Procesar» si aún no ha acabado: esperar
+r["despues"] = sorted(app.dependency_status)
+r["resumen"] = app.deps_resumen.get()
+r["en_el_hilo_principal"] = lentos
+r["claves"] = sorted(d["key"] for d in gui.DEPENDENCIES + gui.MODULOS)
+root.destroy()
+print(json.dumps(r))
+"""
+    for que, codigo in (("motor", codigo_motor), ("ventana", codigo_ventana)):
+        try:
+            proc = subprocess.run([sys.executable, "-c", codigo], cwd=aqui_sd, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=180)
+            r = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.returncode == 0 and proc.stdout.strip() else None
+            if r is None:
+                fallos.append(f"{que}: no acaba bien (código {proc.returncode}): {proc.stderr.strip()[-300:]}")
+            elif que == "motor":
+                if r["al_importar"]:
+                    fallos.append(f"importar el motor carga {', '.join(r['al_importar'])} (tendría que esperar a usarlo)")
+                if not all(r["iguales"]):
+                    fallos.append(f"las funciones de scipy del motor no dan lo mismo que scipy ({r['iguales']})")
+                if r["mediana_rota"]:
+                    fallos.append("la prueba del filtro de mediana falla con el scipy de siempre")
+            else:
+                if r["al_salir"] or r["app_s"] >= 2.5:
+                    fallos.append(f"la ventana espera a comprobar las dependencias para salir ({r['app_s']} s; ya "
+                                  f"comprobadas: {r['al_salir']})")
+                elif "omprobando" not in r["resumen_al_salir"]:
+                    fallos.append(f"mientras se comprueba, el resumen no lo dice ({r['resumen_al_salir']!r})")
+                if r["despues"] != r["claves"]:
+                    fallos.append(f"antes de procesar no espera a la comprobación (comprobadas: {r['despues']})")
+                elif not r["resumen"].startswith("✔"):
+                    fallos.append(f"al acabar la comprobación, el resumen sale mal ({r['resumen']!r})")
+                if any(r["en_el_hilo_principal"]):
+                    fallos.append("los programas externos se comprueban en el hilo de la ventana")
+        except Exception as e:
+            fallos.append(f"{que}: revienta ({type(e).__name__}: {e})")
+    out.append(("arranque_rapido", "la ventana sale sin cargar scipy ni esperar a comprobar ffmpeg, ffprobe y mkvmerge "
+                "(van en otro hilo; antes de procesar se espera); el motor carga scipy al usarlo y da lo mismo", fallos))
     # (1.4.24; El increíble Hulk 1x02: dos frases 8 s antes y, donde se dicen, silencio, sin que nada avisara)
     # voz_contra_voz con las voces fabricadas de un episodio de 120 s: frases cada 6 s, el castellano 0,2-0,3 s más
     # tarde y más largo o más corto (lo normal en un doblaje): nada; una frase 8 s antes: descolocada; una que el

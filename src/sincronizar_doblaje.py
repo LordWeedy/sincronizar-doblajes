@@ -47,14 +47,48 @@ from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import numpy as np
-from scipy.ndimage import (binary_dilation, gaussian_filter1d, label, maximum_filter, median_filter,
-                           uniform_filter1d, zoom)
-from scipy.signal import butter, fftconvolve, resample_poly, sosfilt, sosfiltfilt
-from scipy import fft as sp_fft
 import limpiar_vhs
 import forzados_vo
 
-VERSION = '1.4.32'
+# (1.4.33, el usuario: «tarda un rato en iniciarse el programa») scipy se carga la primera vez que se usa, no al importar
+# el motor: la ventana lo importa por sus utilidades (nombres, informes, versiones) y no analiza nada (el análisis va en
+# otro proceso), y cargar scipy.signal y scipy.ndimage le costaba 2 s al abrir, y más de 8 s con el disco frío. El
+# análisis lo carga en cuanto lo necesita: el mismo trabajo, en otro momento, y las mismas funciones.
+_SCIPY = {}
+
+
+def _scipy(modulo):
+    m = _SCIPY.get(modulo)
+    if m is None:
+        m = _SCIPY[modulo] = importlib.import_module(modulo)
+    return m
+
+
+def _de_scipy(modulo, nombre):
+    def funcion(*args, **kwargs):
+        return getattr(_scipy(modulo), nombre)(*args, **kwargs)
+    funcion.__name__ = funcion.__qualname__ = nombre
+    funcion.__doc__ = f"{modulo}.{nombre} (scipy se carga la primera vez que se usa)"
+    return funcion
+
+
+class _ModuloScipy:
+    """Un módulo de scipy que se carga la primera vez que se usa algo suyo."""
+    def __init__(self, modulo):
+        self._modulo = modulo
+
+    def __getattr__(self, nombre):
+        return getattr(_scipy(self._modulo), nombre)
+
+
+binary_dilation, gaussian_filter1d, label, maximum_filter, median_filter, uniform_filter1d, zoom = (
+    _de_scipy("scipy.ndimage", n) for n in ("binary_dilation", "gaussian_filter1d", "label", "maximum_filter",
+                                             "median_filter", "uniform_filter1d", "zoom"))
+butter, fftconvolve, resample_poly, sosfilt, sosfiltfilt = (
+    _de_scipy("scipy.signal", n) for n in ("butter", "fftconvolve", "resample_poly", "sosfilt", "sosfiltfilt"))
+sp_fft = _ModuloScipy("scipy.fft")
+
+VERSION = '1.4.33'
 
 
 def _version_programa():

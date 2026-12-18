@@ -44,7 +44,7 @@ import zlib
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = '1.4.32'
+VERSION = '1.4.33'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 # el icono de las ondas (pedido del usuario, 29-10-2026), en la esquina de la ventana y en la barra de tareas
 ICONO = os.path.join(AQUI, "Sync_Master.ico")
@@ -1286,7 +1286,7 @@ class App:
 
         self._setup_gui()
         self.apply_theme()
-        self.check_dependencies()
+        self._comprobar_dependencias_aparte()
         self.master.after(150, self._poll_queue)
         if not ffmpeg_disponible():
             self.master.after(600, self._offer_downloads)
@@ -1295,15 +1295,8 @@ class App:
                 self.act.empezar()
             except Exception:
                 pass
-        # numpy demasiado viejo (sd.numpy_viejo): por qué falla y cómo actualizarlo. Después de la señal de arranque que
-        # espera el actualizador (va a los 1,5 s), que sale aunque este aviso siga abierto
-        aviso = sd.numpy_viejo(python=python_analisis()) if sd else None
-        if aviso:
-            self.master.after(2500, lambda: self._show_warning("numpy demasiado viejo", aviso))
-        # scipy con el filtro de mediana roto (sd.scipy_mediana_rota; la 1.15.1): igual
-        roto = sd.scipy_mediana_rota(python=python_analisis()) if sd and not aviso else None
-        if roto:
-            self.master.after(2500, lambda: self._show_warning("scipy con un fallo", roto))
+        # numpy demasiado viejo (sd.numpy_viejo) o scipy con el filtro de mediana roto (sd.scipy_mediana_rota; la
+        # 1.15.1): por qué falla y cómo actualizarlo, al acabar la comprobación del arranque (_fin_dependencias_al_abrir)
 
     def _offer_downloads(self):
         """Descarga ffmpeg si falta (numpy/scipy ya están: si faltaran, la GUI no habría llegado a abrirse)."""
@@ -1879,22 +1872,81 @@ class App:
             self.deps_detalle.grid_remove()
             self.deps_boton.config(text="Mostrar ▾")
 
-    def check_dependencies(self):
-        missing = []
-        palette = self._get_palette()
+    @staticmethod
+    def _medir_dependencias():
+        """Lo que tarda de la comprobación (lanzar ffmpeg, ffprobe y mkvmerge, cargar los módulos y probar el filtro de
+        mediana de scipy), sin tocar la ventana: al abrir se hace en otro hilo (_comprobar_dependencias_aparte)."""
+        estados = {}
         for dep in DEPENDENCIES + MODULOS:
             if dep in DEPENDENCIES:
                 # MKVToolNix no siempre se añade al PATH: se busca también donde lo instala
                 ruta = sd.ruta_mkvmerge() if dep['key'] == 'mkvmerge' and sd else None
                 status = check_dependency_binary(ruta or dep['key'])
-                detail = status.get('version') or status.get('path')
             else:
                 status = check_module(dep['key'])
+                aviso = sd.numpy_viejo(status['version'], python=python_analisis()) \
+                    if dep['key'] == 'numpy' and status['found'] and sd else None
+                if aviso:
+                    status = dict(status, found=False, viejo=True, aviso=aviso)     # (sd.NUMPY_MIN: con el 1 falla)
+                aviso = sd.scipy_mediana_rota(python=python_analisis()) \
+                    if dep['key'] == 'scipy' and status['found'] and sd else None
+                if aviso:
+                    status = dict(status, found=False, roto=True, aviso=aviso)      # (la 1.15.1: el filtro de mediana)
+            estados[dep['key']] = status
+        return estados
+
+    def _comprobar_dependencias_aparte(self):
+        """(1.4.33, el usuario: «tarda un rato en iniciarse el programa») Al abrir, la comprobación va en otro hilo y la
+        ventana sale sin esperarla: lanzar ffmpeg, ffprobe y mkvmerge y probar scipy le costaba de 0,5 a 3 s antes de
+        enseñarse. Mientras, las filas dicen «comprobando...»; antes de procesar se espera a que acabe."""
+        self._deps_al_abrir = {}
+
+        def medir():
+            try:
+                self._deps_al_abrir["estados"] = self._medir_dependencias()
+            except Exception as e:
+                self._deps_al_abrir["error"] = e
+
+        self._hilo_deps = threading.Thread(target=medir, daemon=True)
+        self._hilo_deps.start()
+
+        def mirar():
+            if self._hilo_deps is None:
+                return
+            if self._hilo_deps.is_alive():
+                self.master.after(100, mirar)
+            else:
+                self._fin_dependencias_al_abrir()
+        self.master.after(100, mirar)
+
+    def _fin_dependencias_al_abrir(self):
+        """Muestra la comprobación del arranque (una vez) y los avisos de numpy viejo y scipy roto, que van después de
+        la señal de arranque que espera el actualizador (a los 1,5 s), que sale aunque el aviso siga abierto."""
+        hilo, self._hilo_deps = getattr(self, "_hilo_deps", None), None
+        if hilo is None:
+            return
+        hilo.join()
+        estados = self._deps_al_abrir.get("estados")
+        if estados is None:         # (si fallara en el hilo, como antes: aquí)
+            self.check_dependencies()
+            return
+        self.check_dependencies(estados)
+        for clave, titulo in (("numpy", "numpy demasiado viejo"), ("scipy", "scipy con un fallo")):
+            aviso = estados.get(clave, {}).get("aviso")
+            if aviso:
+                self.master.after(2500, lambda t=titulo, a=aviso: self._show_warning(t, a))
+                break
+
+    def check_dependencies(self, estados=None):
+        missing = []
+        palette = self._get_palette()
+        estados = estados or self._medir_dependencias()
+        for dep in DEPENDENCIES + MODULOS:
+            status = estados[dep['key']]
+            if dep in DEPENDENCIES:
+                detail = status.get('version') or status.get('path')
+            else:
                 detail = status['version'] or "instalado"
-                if dep['key'] == 'numpy' and status['found'] and sd and sd.numpy_viejo(status['version']):
-                    status = dict(status, found=False, viejo=True)      # (sd.NUMPY_MIN: con el 1 falla)
-                if dep['key'] == 'scipy' and status['found'] and sd and sd.scipy_mediana_rota():
-                    status = dict(status, found=False, roto=True)       # (la 1.15.1: el filtro de mediana)
             self.dependency_status[dep['key']] = status
             if status['found']:
                 icon, color, text = "✔", palette['ok'], f"{dep['label']}: {detail}"
@@ -2863,6 +2915,7 @@ class App:
                                (f"\n\nHay {incompletos} fila(s) incompletas." if incompletos else "") +
                                "\n\nPara rehacer uno ya hecho: clic derecho → «Volver a procesar».")
             return
+        self._fin_dependencias_al_abrir()   # (si la comprobación del arranque aún no ha acabado, se espera: 1.4.33)
         missing = [d['label'] for d in DEPENDENCIES + MODULOS
                    if not d.get('opcional') and not self.dependency_status.get(d['key'], {}).get('found')]
         if missing:

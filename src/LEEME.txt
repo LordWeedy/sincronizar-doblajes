@@ -31,6 +31,10 @@ CÓMO ABRIRLO
    - En la cabecera, las dependencias van plegadas en una línea ("✔ Todo lo necesario está
      instalado"); "Mostrar" despliega el detalle. Si falta algo, se despliega solo, con el botón
      "Descargar lo que falta".
+   - Desde la 1.4.33 la ventana sale sin esperar a esa comprobación (se hace con ella ya abierta; la
+     línea dice "Comprobando..." un momento) y sin cargar scipy, que solo se carga al analizar: abre
+     en algo más de un segundo en vez de 4 o 5, y mucho antes con el equipo recién encendido. Si
+     pulsas Procesar antes de que acabe la comprobación, se espera a ella.
 3. Se actualiza solo: arriba a la derecha sale la versión y, cuando hay una nueva, el botón
    "Actualizar a la ..." (ver ACTUALIZACIONES, al final). Para actualizar a mano, descomprime el
    paquete nuevo encima de esta carpeta (lo descargado y tus ajustes se quedan) y cierra y vuelve a
