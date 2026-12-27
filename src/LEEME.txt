@@ -346,6 +346,9 @@ subtítulo: añade el vídeo como original y el .srt, sin doblaje. La fila queda
 El subtítulo se compara con la voz del propio vídeo (con sus dos audios, el doblado y el original),
 se corrigen sus erratas y, si estaba hecho para otra versión, su desfase, velocidad o montaje (en
 las pruebas: un .srt que iba 0,7 s tarde quedó a 5 ms; uno hecho para la versión PAL, a 5 ms).
+Si las dos voces encajan casi igual, manda la del audio predeterminado (en tus finales, el
+castellano): con una RAW con voz en off encima del original, el .srt quedaba donde entra esa voz,
+algo tarde (desde la 1.4.34).
 Se guarda como ..._[es-ES]_SUBS_SYNC.srt con su informe y, si está marcado "Muxear", se crea un MKV
 nuevo con el vídeo y el subtítulo añadido detrás de los que ya tuviera (no predeterminado); en ese
 caso el .srt va solo dentro del MKV y no se deja copia (el informe sí se queda). El vídeo de

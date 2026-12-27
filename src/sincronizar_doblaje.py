@@ -88,7 +88,7 @@ butter, fftconvolve, resample_poly, sosfilt, sosfiltfilt = (
     _de_scipy("scipy.signal", n) for n in ("butter", "fftconvolve", "resample_poly", "sosfilt", "sosfiltfilt"))
 sp_fft = _ModuloScipy("scipy.fft")
 
-VERSION = '1.4.33'
+VERSION = '1.4.34'
 
 
 def _version_programa():
@@ -1125,23 +1125,78 @@ def acelerar(x, vel):
     return out
 
 
+# lo medido con las marcas de tiempo se lleva al fps habitual que tenga a menos de un 0,2 %
+FPS_HABITUALES = [Fraction(24000, 1001), Fraction(24), Fraction(25), Fraction(30000, 1001), Fraction(30),
+                  Fraction(48), Fraction(50), Fraction(60000, 1001), Fraction(60)]
+_FPS_VIDEO = {}
+
+
+def _fps_medidos(path, idx, que="packet"):
+    """Fotogramas por segundo según las marcas de tiempo de tres trozos de 20 s del vídeo (al 10, 50 y 90 %): de sus
+    paquetes («packet», sin decodificar) o de sus fotogramas («frame», decodificando). None si no se puede medir o si
+    los trozos no van igual (fps variable: ahí se queda la etiqueta)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", **SIN_VENTANA)
+    try:
+        dur = float(r.stdout.strip())
+    except ValueError:
+        return None
+    campo = "pts_time" if que == "packet" else "best_effort_timestamp_time"
+    medidas = []
+    for f in (0.1, 0.5, 0.9):
+        ini = max(0.0, min(dur * f, dur - 20))
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", str(idx), "-read_intervals", f"{ini:.1f}%+20",
+                            "-show_entries", f"{que}={campo}", "-of", "csv=p=0", path],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", **SIN_VENTANA)
+        # (los fotogramas salen con una coma detrás: «0.040000,»)
+        valores = (x.split(",")[0] for x in r.stdout.split())
+        pts = sorted({float(x) for x in valores if x.replace(".", "", 1).replace("-", "", 1).isdigit()})
+        if len(pts) >= 20 and pts[-1] - pts[0] >= 1:
+            medidas.append((len(pts) - 1) / (pts[-1] - pts[0]))
+    if not medidas or max(medidas) / min(medidas) - 1 > 0.01:
+        return None
+    return float(np.median(medidas))
+
+
 def fps_video(path):
-    """Fotogramas por segundo del vídeo (Fraction) o None."""
+    """Fotogramas por segundo del vídeo (Fraction) o None. (1.4.34, la RAW de Roswell 1x01) La etiqueta del contenedor
+    se comprueba con las marcas de tiempo: un MKV de DVD hecho con un mkvmerge viejo lleva la duración de un campo
+    (20 ms) y ffprobe da 50 fps con 25 de verdad; al adaptar la velocidad del original, su vídeo salía al doble de
+    rápido. Si los paquetes no van con la etiqueta, deciden los fotogramas decodificados (un entrelazado con un
+    paquete por campo tiene el doble de paquetes que de fotogramas, y ahí la etiqueta acierta)."""
     idx = pista_video(path)
     if idx is None:
         return None
+    try:
+        st = os.stat(path)
+        clave = (os.path.normcase(os.path.abspath(path)), st.st_size, st.st_mtime_ns)
+    except OSError:
+        clave = None
+    if clave in _FPS_VIDEO:
+        return _FPS_VIDEO[clave]
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", str(idx), "-show_entries",
                         "stream=r_frame_rate,avg_frame_rate", "-of", "json", path],
                        capture_output=True, text=True, encoding="utf-8", errors="replace", **SIN_VENTANA)
     s = (json.loads(r.stdout or "{}").get("streams") or [{}])[0]
-    for clave in ("avg_frame_rate", "r_frame_rate"):
+    fps = None
+    for campo in ("avg_frame_rate", "r_frame_rate"):
         try:
-            f = Fraction(s.get(clave) or "0")
+            f = Fraction(s.get(campo) or "0")
             if 5 < f < 200:
-                return f
+                fps = f
+                break
         except (ValueError, ZeroDivisionError):
             pass
-    return None
+    if fps:
+        medido = _fps_medidos(path, idx, "packet")
+        if medido and abs(float(fps) / medido - 1) > 0.01:
+            medido = _fps_medidos(path, idx, "frame")
+            if medido and abs(float(fps) / medido - 1) > 0.01:
+                fps = next((f for f in FPS_HABITUALES if abs(float(f) / medido - 1) < 0.002),
+                           Fraction(round(medido * 1000), 1000))
+    if clave:
+        _FPS_VIDEO[clave] = fps
+    return fps
 
 
 def fps_variable(path):
@@ -3028,14 +3083,16 @@ def intentos_decodificar(deco, w=None, h=None):
 
 
 def fotogramas_esperados(path, idx):
-    """Duración x fotogramas por segundo (para notar si la GPU se salta fotogramas), o None."""
+    """Duración x fotogramas por segundo (para notar si la GPU se salta fotogramas), o None. Con los fps de verdad
+    (fps_video, 1.4.34): con los de la etiqueta, un MKV de DVD a 25 fps que dice 50 parecía perder la mitad."""
+    fps = fps_video(path)
+    if not fps:
+        return None
     try:
-        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", str(idx), "-show_entries",
-                            "stream=avg_frame_rate:format=duration", "-of", "json", path],
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, **SIN_VENTANA)
-        j = json.loads(r.stdout)
-        return float(Fraction(j["streams"][0]["avg_frame_rate"])) * float(j["format"]["duration"])
-    except (subprocess.CalledProcessError, KeyError, IndexError, ValueError, ZeroDivisionError):
+        return float(fps) * float(r.stdout.strip())
+    except (subprocess.CalledProcessError, ValueError):
         return None
 
 
@@ -10463,6 +10520,8 @@ SUB_MIN_TRAMO = 4       # subtítulos de un tramo de otro desfase (con menos, al
 # de otra versión va en el mismo orden; solo puede tener metraje de más entre dos subtítulos)
 SUB_TOL_ORDEN = 0.2
 SUB_MEJORA_TRAMO = 0.1  # encaje (correlación) que tiene que ganar un tramo con el desfase de un vecino para unirse a él
+SUB_EMPATE_TRAMOS = 0.005   # encaje que tiene que ganar una conversión con más tramos a otra con menos (1.4.34)
+SUB_PREFERIDA = 0.8     # la voz preferida (medir_subtitulo) se usa si encaja al menos así frente a la mejor (1.4.34)
 SUB_BLOQUE_MIN = 1.0    # s de solape con el vecino a partir de los cuales se busca un bloque desplazado
 SUB_BORDE_MEJORA = 0.05     # parecido que tiene que ganar una ventana del borde saliéndose de la voz (ventanas_sub)
 RE_SUB_COLOCADO = re.compile(rb"\{\\(an?\d|pos|move)")    # subtítulo colocado en pantalla: un cartel, solapa a propósito
@@ -10597,12 +10656,15 @@ def en_cadena(bs, tol=0.3):
     return ok
 
 
-def medir_subtitulo(iv, refs):
+def medir_subtitulo(iv, refs, preferida=None):
     """Con qué voz encaja un subtítulo (iv: sus intervalos en orden, en su propio tiempo): para cada referencia de refs
     ({"doblaje": ref, "original": ref}) y cada velocidad (la misma o una conversión habitual), las ventanas que caen en
     el mismo desfase que su vecina. Si una referencia encaja a la misma velocidad y sin desfase (hecho para ella), esa;
-    si no, la que más encaje (a igualdad, el original, que es la imagen que se ve). Devuelve dict(ref, a, ventanas,
-    cadena, n, suma, identidad) o None si no encaja con claridad con ninguna."""
+    si no, la que más encaje (a igualdad, el original, que es la imagen que se ve). preferida: la clave de refs que se
+    usa si encaja al menos SUB_PREFERIDA de lo que encaja la mejor (1.4.34, «solo subtítulos» con la pista
+    predeterminada: con una RAW con voz rusa en off, la rusa encajaba algo más que la castellana y el subtítulo
+    quedaba donde entra la voz en off, 0,13 s tarde). Devuelve dict(ref, a, ventanas, cadena, n, suma, identidad) o
+    None si no encaja con claridad con ninguna."""
     res = []
     for nombre, ref in refs.items():
         if ref is None or len(ref["v"]) < 60 * FR_VOZ:
@@ -10616,6 +10678,9 @@ def medir_subtitulo(iv, refs):
                                 suma=float(sum(c for (_, _, c), o in zip(w, cad) if o))))
     if not res:
         return None
+    propias = [r for r in res if preferida is not None and r["ref"] == preferida]
+    if propias and max(r["suma"] for r in propias) >= SUB_PREFERIDA * max(r["suma"] for r in res):
+        res = propias
 
     def identidad(r):
         """A la misma velocidad y la mayoría de las ventanas (todas, no solo las de la cadena: una velocidad a un 0,1 %
@@ -10675,9 +10740,16 @@ def tramos_subtitulo(iv, ref, r):
     """Cómo se lleva un subtítulo de otra versión al tiempo de ref: (a, desfase de cada subtítulo), con t_ref = a·t + L.
     Para la velocidad elegida y sus alternativas, los tramos (tramos_velocidad); se queda la que mejor encaja con la
     voz con el subtítulo entero (T3 fabricado, a 25/24: las ventanas preferían 25/23,976, a un 0,1 %, y quedaba a 63 ms
-    de media y 177 de máximo; con el encaje de todo, 10 y 11 ms)."""
+    de media y 177 de máximo; con el encaje de todo, 10 y 11 ms).
+    (1.4.34, Roswell 1x01: un .srt de 23,976 en una RAW PAL con voz rusa en off) Entre las que encajan casi igual (a
+    menos de SUB_EMPATE_TRAMOS de la mejor), la de menos tramos: 25/24 en 4 tramos encajaba 0,6033 y 25/23,976 de una
+    pieza, 0,6032; ganaba la de los escalones, que imitaban la diferencia de velocidad y dentro de cada tramo se iban
+    hasta 0,4 s de la voz castellana."""
     opciones = [tramos_velocidad(iv, ref, x) for x in [r] + r.get("alternativas", [])]
-    return max(opciones, key=lambda o: encaje(ref, o[0] * iv[:, 0] + o[1], o[0] * iv[:, 1] + o[1]))
+    puntos = [encaje(ref, o[0] * iv[:, 0] + o[1], o[0] * iv[:, 1] + o[1]) for o in opciones]
+    tramos = [1 + int(np.sum(np.abs(np.diff(o[1])) >= 0.05)) for o in opciones]
+    casi = [i for i in range(len(opciones)) if puntos[i] >= max(puntos) - SUB_EMPATE_TRAMOS]
+    return opciones[min(casi, key=lambda i: (tramos[i], -puntos[i]))]
 
 
 def tramos_velocidad(iv, ref, r):
@@ -11012,11 +11084,12 @@ def mismo_nombre(sub, video):
     return a == b or a.startswith(b + ".")
 
 
-def preparar_subtitulo(src, mapa, refs, t_audio, defecto, nombre, datos=None, duracion=None):
+def preparar_subtitulo(src, mapa, refs, t_audio, defecto, nombre, datos=None, duracion=None, preferida=None):
     """Un subtítulo (.srt, o .ass si src termina así) llevado al tiempo del audio sincronizado, sin escribirlo. Con refs
     (curvas de voz del doblaje y del original) averigua para qué versión está hecho, corrige sus erratas y lo convierte;
     sin refs, se da por hecho que va con el doblaje (como antes). defecto: "doblaje" u "original", si no se puede saber.
-    duracion: la del resultado (s), si se sabe: lo que caiga después tampoco está.
+    duracion: la del resultado (s), si se sabe: lo que caiga después tampoco está. preferida: la voz de refs que se
+    prefiere si encaja casi como la mejor (medir_subtitulo).
     Devuelve (bytes, líneas, lo que se ha visto para el informe, avisos)."""
     if datos is None:
         with open(src, "rb") as f:
@@ -11049,7 +11122,7 @@ def preparar_subtitulo(src, mapa, refs, t_audio, defecto, nombre, datos=None, du
     orden = np.flatnonzero(usar)[np.argsort(iv0[usar, 0], kind="stable")]
     iv = iv0[orden]
     informe, avisos = [], []
-    r = medir_subtitulo(iv, refs) if len(iv) >= 20 else None
+    r = medir_subtitulo(iv, refs, preferida) if len(iv) >= 20 else None
     a, L = 1.0, np.zeros(len(iv))
     if r is None:
         donde = defecto
@@ -11159,11 +11232,24 @@ def ruta_subs_solo(video, idioma="es-ES", carpeta=None):
     return viejo if not os.path.exists(ruta) and os.path.exists(viejo) else ruta
 
 
+def audio_predeterminado(path):
+    """Índice (de ffprobe) de la pista de audio predeterminada, la que suena al abrir el vídeo, o None si no se
+    distingue (ninguna o todas marcadas)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                        "stream=index:stream_disposition=default", "-of", "json", path],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", **SIN_VENTANA)
+    st = json.loads(r.stdout or "{}").get("streams") or []
+    pred = [s["index"] for s in st if (s.get("disposition") or {}).get("default")]
+    return pred[0] if pred and len(pred) < len(st) else None
+
+
 def sincronizar_subtitulos(video, sub_path, out_path, p=print):
     """Modo «solo subtítulos»: el vídeo ya está hecho, con su audio (un final ya muxeado), y se le ajusta un subtítulo.
-    Se compara con la voz del propio vídeo (con la primera pista y con la primera en otro idioma: la doblada y la
-    versión original van con la misma imagen), se corrigen sus erratas y, si estaba hecho para otra versión, su
-    desfase, velocidad o montaje; se guarda en out_path con su informe al lado. Devuelve los avisos."""
+    Se compara con la voz del propio vídeo (con la pista predeterminada, o la primera, y con la primera en otro
+    idioma: la doblada y la versión original van con la misma imagen), se corrigen sus erratas y, si estaba hecho para
+    otra versión, su desfase, velocidad o montaje; se guarda en out_path con su informe al lado. Devuelve los avisos.
+    (1.4.34) La voz de la predeterminada (en los finales, el castellano) se prefiere si encaja casi como la otra: con
+    una RAW con voz rusa en off, la rusa encajaba algo más y el subtítulo quedaba 0,13 s tarde del castellano."""
     log = []
 
     def p2(msg=""):
@@ -11176,17 +11262,22 @@ def sincronizar_subtitulos(video, sub_path, out_path, p=print):
     pistas = pistas_audio(video)
     if not pistas:
         raise RuntimeError("el vídeo no tiene audio con el que comparar el subtítulo")
-    elegidas = [pistas[0]] + [s for s in pistas[1:] if idioma_pista(s) != idioma_pista(pistas[0])][:1]
+    pred = audio_predeterminado(video)
+    base = next((s for s in pistas if s["index"] == pred), pistas[0])
+    elegidas = [base] + [s for s in pistas if s is not base and idioma_pista(s) != idioma_pista(base)][:1]
+    clave = lambda s: f"vídeo ({idioma_iso(idioma_pista(s)) or 'pista ' + str(s['index'])})"
     refs = {}
     for s in elegidas:
-        refs[f"vídeo ({idioma_iso(idioma_pista(s)) or 'pista ' + str(s['index'])})"] = voz_referencia(
-            cargar(video, s, AR, 2), max(0.0, float(s.get("start_time") or 0)))
-    p2("Se compara con la voz de: " + ", ".join(k[len("vídeo ("):-1] for k in refs))
+        refs[clave(s)] = voz_referencia(cargar(video, s, AR, 2), max(0.0, float(s.get("start_time") or 0)))
+    preferida = clave(base) if pred is not None and len(refs) > 1 else None
+    p2("Se compara con la voz de: " + ", ".join(k[len("vídeo ("):-1] + (" (la predeterminada: se prefiere si encaja "
+                                                                        "casi igual)" if k == preferida else "")
+                                                for k in refs))
     mapa = dict(pre=0.0, k=0.0, L=[0.0], inicios=[0.0], fines=[1e12], vel=[1, 1])     # el vídeo tal cual
     # si no se puede comprobar, se deja como está (en el tiempo del vídeo)
     fin_video = max(r["t0"] + len(r["v"]) * r["escala"] / FR_VOZ for r in refs.values())
     datos, n, informe, avisos = preparar_subtitulo(sub_path, mapa, refs, 0.0, next(iter(refs)),
-                                                   os.path.basename(sub_path), duracion=fin_video)
+                                                   os.path.basename(sub_path), duracion=fin_video, preferida=preferida)
     for x in informe:
         p2(f"Subtítulos: {x}")
     p2("Avisos: " + ("ninguno" if not avisos else ""))

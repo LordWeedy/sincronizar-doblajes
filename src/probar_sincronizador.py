@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.33'
+VERSION = '1.4.34'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -1040,6 +1040,103 @@ def subs_trozo_desplazado(sd, np):
     return fallos
 
 
+def subs_empate_tramos(sd, np):
+    """(1.4.34; Roswell 1x01: un .srt de 23,976 en una RAW PAL con voz rusa en off) Entre dos conversiones que encajan
+    casi igual con la voz, la de menos tramos: 25/23,976 de una pieza encajaba 0,6032 y 25/24 en 4 tramos 0,6033, y
+    ganaba la de los escalones (dentro de cada tramo se iba hasta 0,4 s). Si la de los tramos encaja claramente mejor,
+    sigue ganando ella. Con lo que encaja cada una fijado (la voz real no se puede fabricar)."""
+    from fractions import Fraction
+    iv = np.array([(t, t + 2.0) for t in np.arange(10.0, 2400.0, 5.0)])
+    ref = dict(v=np.zeros(2500 * sd.FR_VOZ, np.float32), t0=0.0, escala=1.0)
+    escalones = np.where(iv[:, 0] < 600, 0.08, np.where(iv[:, 0] < 1300, -0.58, np.where(iv[:, 0] < 2000, -1.2, -1.85)))
+    opciones = {0.959041: (0.959041, np.full(len(iv), 0.37)), 0.96: (0.96, escalones)}
+    r = dict(a=Fraction(960, 1001), alternativas=[dict(a=Fraction(24, 25))])
+    antes, fallos = (sd.tramos_velocidad, sd.encaje), []
+
+    def de_cual(ini):
+        return next(k for k, (a, L) in opciones.items() if np.allclose(ini, a * iv[:, 0] + L))
+    try:
+        sd.tramos_velocidad = lambda iv_, ref_, x: opciones[round(float(x["a"]), 6)]
+        for nombre, notas, esperado in (("casi igual", {0.959041: 0.6032, 0.96: 0.6033}, 0.959041),
+                                        ("la de los tramos, claramente mejor", {0.959041: 0.60, 0.96: 0.65}, 0.96)):
+            sd.encaje = lambda ref_, ini, fin, margen=5.0, notas=notas: notas[de_cual(ini)]
+            a, _ = sd.tramos_subtitulo(iv, ref, r)
+            if round(a, 6) != esperado:
+                fallos.append(f"{nombre}: gana {a} (tendría que ganar {esperado})")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    finally:
+        sd.tramos_velocidad, sd.encaje = antes
+    return fallos
+
+
+def subs_voz_predeterminada(sd, np):
+    """(1.4.34; Roswell 1x01: el .srt, con la voz rusa en off de la RAW, quedaba 0,13 s tarde del castellano) En «solo
+    subtítulos» se prefiere la voz de la pista predeterminada si encaja casi como la otra; si no encaja, la otra.
+    Voces sintéticas de 10 min (la doblada a su tiempo; la voz en off, 0,4 s tarde y más larga) con un .srt de 23,976,
+    y un MKV fabricado con el ruso primero y el castellano predeterminado."""
+    rng, t, iv_ref = np.random.default_rng(3), 2.0, []
+    while t < 590:
+        d = rng.uniform(1.0, 3.0)
+        iv_ref.append((t, t + d))
+        t += d + rng.uniform(0.5, 2.5)
+    iv_ref = np.array(iv_ref)
+    doblada, en_off = np.zeros(600 * sd.FR_VOZ, np.float32), np.zeros(600 * sd.FR_VOZ, np.float32)
+    for a, b in iv_ref:
+        doblada[int(a * sd.FR_VOZ):int(b * sd.FR_VOZ)] = 1
+        en_off[int((a + 0.4) * sd.FR_VOZ):int((b + 0.9) * sd.FR_VOZ)] = 1
+    ruido = rng.uniform(0, 1, 600 * sd.FR_VOZ).astype(np.float32)
+    iv = iv_ref * 25025 / 24000 + 0.3
+    fallos = []
+    for nombre, voz_doblada, esperada in (("las dos encajan", doblada, "doblada"),
+                                          ("la doblada no encaja", ruido, "en off")):
+        refs = {"doblada": dict(v=voz_doblada, t0=0.0, escala=1.0), "en off": dict(v=en_off, t0=0.0, escala=1.0)}
+        try:
+            r = sd.medir_subtitulo(iv, refs, preferida="doblada")
+        except Exception as e:
+            fallos.append(f"{nombre}: revienta ({type(e).__name__}: {e})")
+            continue
+        if r is None or r["ref"] != esperada:
+            fallos.append(f"{nombre}: elige {None if r is None else r['ref']} (tendría que ser la {esperada})")
+        elif esperada == "doblada":
+            a, L = sd.tramos_subtitulo(iv, refs["doblada"], r)
+            err = np.median(np.abs(a * iv[:, 0] + L - iv_ref[:, 0]))
+            if err > 0.1:
+                fallos.append(f"{nombre}: los subtítulos quedan a {err:.2f} s de la voz doblada")
+    # la predeterminada del vídeo es la que se prefiere (y si todas lo son, ninguna)
+    with tempfile.TemporaryDirectory(prefix="voz_pred_") as d:
+        srt = os.path.join(d, "s.srt")
+        escribir_srt_prueba(srt, [(1.0, 2.0, "Hola")])
+        for nombre, disp, pref_esperada in (("el castellano predeterminado", ["0", "default"], "vídeo (spa)"),
+                                            ("las dos predeterminadas", ["default", "default"], None)):
+            mkv = os.path.join(d, f"v{len(disp[0])}.mkv")
+            hecho = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=25:d=3",
+                                    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-f", "lavfi", "-i",
+                                    "anullsrc=r=48000:cl=stereo", "-t", "3", "-map", "0:v", "-map", "1:a", "-map", "2:a",
+                                    "-c:v", "mpeg4", "-c:a", "flac", "-metadata:s:a:0", "language=rus",
+                                    "-metadata:s:a:1", "language=spa", "-disposition:a:0", disp[0],
+                                    "-disposition:a:1", disp[1], mkv], capture_output=True).returncode
+            if hecho:
+                fallos.append(f"{nombre}: no se pudo fabricar el vídeo")
+                continue
+            visto, antes = {}, sd.preparar_subtitulo
+
+            def falso(src, mapa, refs, t_audio, defecto, nombre_s, datos=None, duracion=None, preferida=None):
+                visto.update(claves=list(refs), preferida=preferida)
+                return b"", 0, [], []
+            try:
+                sd.preparar_subtitulo = falso
+                sd.sincronizar_subtitulos(mkv, srt, os.path.join(d, f"sale{len(disp[0])}.srt"), p=lambda *_: None)
+            except Exception as e:
+                fallos.append(f"{nombre}: revienta ({type(e).__name__}: {e})")
+            finally:
+                sd.preparar_subtitulo = antes
+            if visto.get("preferida") != pref_esperada or set(visto.get("claves") or []) != {"vídeo (rus)", "vídeo (spa)"}:
+                fallos.append(f"{nombre}: compara con {visto.get('claves')} prefiriendo {visto.get('preferida')} "
+                              f"(tendría que preferir {pref_esperada})")
+    return fallos
+
+
 def pruebas_sueltas(carpeta=CARPETA):
     """Comprobaciones de funciones sueltas del motor, sin fabricar nada: [(nombre, qué, fallos)]; fallos None: no se ha
     probado (necesita un vídeo de la carpeta de pruebas y no hay carpeta)."""
@@ -1056,6 +1153,11 @@ def pruebas_sueltas(carpeta=CARPETA):
                 "a su sitio", subs_principio(sd, np)))
     out.append(("subs_trozo_desplazado", "subtítulo hecho para el vídeo salvo 8 minutos 0,45 s adelantados: esos "
                 "vuelven a su sitio y lo demás no se toca", subs_trozo_desplazado(sd, np)))
+    out.append(("subs_empate_tramos", "entre dos conversiones de un subtítulo que encajan casi igual, la de menos "
+                "tramos; si la de más encaja claramente mejor, esa", subs_empate_tramos(sd, np)))
+    out.append(("subs_voz_predeterminada", "en «solo subtítulos», la voz de la pista predeterminada si encaja casi "
+                "como la otra (con voz en off en la RAW, el subtítulo no queda donde entra ella)",
+                subs_voz_predeterminada(sd, np)))
     # (1.4.26) la lista «Avisos:» en palabras sencillas y con los minutos del vídeo final (los «del doblaje» y los de
     # los cortes, llevados a él con el mapa; los demás ya lo son)
     mapa = dict(pre=0.0, k=0.0, L=[0.0, 3.0], inicios=[0.0, 60.0], fines=[60.0, 300.0], vel=[1, 1])
@@ -2913,6 +3015,52 @@ print(json.dumps(r))
             fallos.append(f"{que}: revienta ({type(e).__name__}: {e})")
     out.append(("arranque_rapido", "la ventana sale sin cargar scipy ni esperar a comprobar ffmpeg, ffprobe y mkvmerge "
                 "(van en otro hilo; antes de procesar se espera); el motor carga scipy al usarlo y da lo mismo", fallos))
+    # (1.4.34; la RAW de Roswell 1x01, un MKV de DVD hecho con mkvmerge 8: la cabecera lleva la duración de un campo,
+    # 20 ms, y ffprobe da 50 fps con 25 de verdad) los fps son los de los fotogramas: al adaptar la velocidad del
+    # original su vídeo no sale al doble de rápido, y con la GPU no parece que se pierda la mitad; un MKV normal, igual
+    from fractions import Fraction
+    fallos = []
+    with tempfile.TemporaryDirectory(prefix="fps_de_verdad_") as d:
+        normal, campos = os.path.join(d, "normal.mkv"), os.path.join(d, "campos.mkv")
+        aud_p = os.path.join(d, "cast.mka")
+        hechos = [subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=25:d=12",
+                                  "-c:v", "mpeg2video", "-g", "12", normal], capture_output=True).returncode,
+                  subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t",
+                                  "12.6", "-c:a", "flac", aud_p], capture_output=True).returncode]
+        datos = bytearray(open(normal, "rb").read()) if not any(hechos) else bytearray()
+        i = datos.find(b"\x23\xe3\x83")            # DefaultDuration: 40 ms -> 20 ms, como en esa RAW
+        n = datos[i + 3] & 0x0f if i >= 0 and datos[i + 3] >= 0x80 else 0
+        if any(hechos) or not n or int.from_bytes(datos[i + 4:i + 4 + n], "big") != 40000000:
+            fallos.append("no se pudieron fabricar los archivos")
+        else:
+            datos[i + 4:i + 4 + n] = (20000000).to_bytes(n, "big")
+            with open(campos, "wb") as fh:
+                fh.write(datos)
+            r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                "stream=avg_frame_rate", "-of", "csv=p=0", campos], capture_output=True, text=True)
+            if r.stdout.strip().strip(",") != "50/1":
+                fallos.append(f"el MKV fabricado no reproduce el caso (ffprobe da {r.stdout.strip()!r}, no 50/1)")
+            try:
+                for ruta, nombre_f in ((normal, "MKV normal"), (campos, "MKV con 20 ms por fotograma")):
+                    if sd.fps_video(ruta) != 25:
+                        fallos.append(f"{nombre_f}: {sd.fps_video(ruta)} fps (son 25)")
+                    esperados = sd.fotogramas_esperados(ruta, sd.pista_video(ruta))
+                    if not esperados or abs(esperados - 300) > 5:
+                        fallos.append(f"{nombre_f}: se esperan {esperados} fotogramas con la GPU (son 300)")
+                if sd.ruta_mkvmerge():
+                    mkv_p = os.path.join(d, "final.mkv")
+                    sd.muxear(campos, aud_p, mkv_p, vel=Fraction(24000, 25025), p=lambda *_: None)
+                    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                        "packet=pts_time", "-of", "csv=p=0", mkv_p], capture_output=True, text=True)
+                    pts = sorted(float(x) for x in r.stdout.split() if x.replace(".", "", 1).isdigit())
+                    fps_f = (len(pts) - 1) / (pts[-1] - pts[0]) if len(pts) > 1 and pts[-1] > pts[0] else 0
+                    if len(pts) != 300 or abs(fps_f / (25 * 24000 / 25025) - 1) > 0.005:
+                        fallos.append(f"a 23,976 desde 25: el vídeo muxeado va a {fps_f:.3f} fps con {len(pts)} "
+                                      "fotogramas (tendría que ir a 23,976 con 300)")
+            except Exception as e:
+                fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("fps_de_verdad", "un MKV que dice 50 fps y va a 25 se trata como de 25: al adaptar la velocidad del "
+                "original su vídeo no sale al doble", fallos))
     # (1.4.24; El increíble Hulk 1x02: dos frases 8 s antes y, donde se dicen, silencio, sin que nada avisara)
     # voz_contra_voz con las voces fabricadas de un episodio de 120 s: frases cada 6 s, el castellano 0,2-0,3 s más
     # tarde y más largo o más corto (lo normal en un doblaje): nada; una frase 8 s antes: descolocada; una que el
