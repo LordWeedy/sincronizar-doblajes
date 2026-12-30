@@ -44,7 +44,7 @@ import zlib
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = '1.4.34'
+VERSION = '1.4.35'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 # el icono de las ondas (pedido del usuario, 29-10-2026), en la esquina de la ventana y en la barra de tareas
 ICONO = os.path.join(AQUI, "Sync_Master.ico")
@@ -58,6 +58,24 @@ if os.path.isfile(os.path.join(FFMPEG_LOCAL, "ffmpeg.exe")) and FFMPEG_LOCAL not
     os.environ["PATH"] = FFMPEG_LOCAL + os.pathsep + os.environ.get("PATH", "")
 
 sys.path.insert(0, AQUI)
+
+
+def modulo_instalado(nombre):
+    """Si el módulo está instalado, sin cargarlo. Una carpeta suya que se quedó vacía (borrado a medias) es un
+    «paquete de espacio de nombres», sin archivo: no cuenta."""
+    try:
+        spec = importlib.util.find_spec(nombre)
+    except (ImportError, ValueError):
+        return False
+    return spec is not None and spec.origin not in (None, "namespace")
+
+
+def con_el_venv():
+    """Si esta ventana va con el Python del .venv del programa."""
+    return (os.path.normcase(os.path.dirname(os.path.abspath(sys.executable)))
+            == os.path.normcase(os.path.dirname(VENV_PY)))
+
+
 # Actualizaciones (actualizador.py): lo primero, por si la última se quedó a medias (se deshace y se vuelve a abrir).
 # Sin esos archivos, o si fallan, el programa funciona igual, solo que sin actualizaciones.
 try:
@@ -73,6 +91,11 @@ if actualizador is not None:
         ARRANQUE_ACT = None
 try:
     import sincronizar_doblaje as sd
+    # (1.4.35) desde la 1.4.33 scipy se carga la primera vez que se usa, así que el motor se importaba sin él y la
+    # ventana se abría sin poder analizar (y sin ofrecer descargarlo): se mira si está, sin cargarlo
+    for _modulo in ("numpy", "scipy"):
+        if not modulo_instalado(_modulo):
+            raise ImportError(f"No module named '{_modulo}'")
     ERROR_IMPORT = None
 except ImportError as error_import:
     # Abierta con un Python sin numpy/scipy: se relanza con el entorno .venv de al lado.
@@ -220,7 +243,7 @@ def check_dependency_binary(command, version_flags=("--version", "-V", "-version
 
 
 def check_module(nombre):
-    if importlib.util.find_spec(nombre) is None:
+    if not modulo_instalado(nombre):
         return {'found': False, 'version': None}
     try:
         modulo = __import__(nombre)
@@ -234,7 +257,11 @@ def check_module(nombre):
 # ---------------------------------------------------------------------------
 
 PAQUETES = ["numpy", "scipy", "tkinterdnd2"]
-# (zip, lista de sumas SHA-256); si falla la primera fuente se prueba la segunda
+# (1.4.35) Primero, la copia en GitHub de las mismas compilaciones de gyan.dev, con su SHA-256 en la API de GitHub:
+# desde gyan.dev iba a 53 KB/s (casi una hora) y desde GitHub a 55 MB/s. Luego, las de siempre: (zip, lista de sumas
+# SHA-256). Si una fuente falla, o va tan lenta que tardaría más de MAX_DESCARGA_S, se prueba la siguiente.
+GITHUB_GYAN = "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest"
+MAX_DESCARGA_S = 600
 FUENTES_FFMPEG = [
     ("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
      "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256"),
@@ -258,13 +285,15 @@ def ejecutar(cmd, log):
 
 
 def instalar_modulos(log, progreso):
-    """numpy, scipy y tkinterdnd2 en un entorno .venv junto al programa (el Python del usuario no se toca)."""
+    """numpy, scipy y tkinterdnd2 en un entorno .venv junto al programa (el Python del usuario no se toca). Si esta
+    ventana no va con ese .venv, además se ponen al día (arregla un numpy viejo o un scipy roto del .venv); si va con
+    él, no: Windows no deja cambiar los que tiene cargados, y solo se instala lo que falte."""
     if not os.path.exists(VENV_PY):
         log(f"Creando el entorno {VENV_DIR} ...")
         ejecutar([python_analisis(), "-m", "venv", VENV_DIR], log)
     log("Descargando e instalando " + ", ".join(PAQUETES) + " ...")
     ejecutar([VENV_PY, "-m", "pip", "install", "--disable-pip-version-check", "--progress-bar", "off"]
-             + PAQUETES, log)
+             + ([] if con_el_venv() else ["--upgrade"]) + PAQUETES, log)
     ejecutar([VENV_PY, "-c", "import numpy, scipy.signal; print('numpy', numpy.__version__, 'listo')"], log)
 
 
@@ -285,17 +314,43 @@ def _suma_publicada(url_sumas, nombre):
     raise RuntimeError("no se encontró la suma SHA-256 publicada")
 
 
+def _fuente_github_gyan():
+    """(zip «essentials» de la última versión de gyan en GitHub, su SHA-256), según la API de GitHub."""
+    with _abrir_url(GITHUB_GYAN, 30) as r:
+        datos = json.loads(r.read().decode("utf-8"))
+    for a in datos.get("assets", []):
+        if re.fullmatch(r"ffmpeg-[\d.]+-essentials_build\.zip", str(a.get("name", ""))):
+            suma = str(a.get("digest") or "")
+            if re.fullmatch(r"sha256:[0-9a-fA-F]{64}", suma):
+                return a["browser_download_url"], suma[7:].lower()
+    raise RuntimeError("la última versión en GitHub no trae el zip «essentials» con su suma SHA-256")
+
+
+def demasiado_lenta(hecho, total, segundos):
+    """Si a la velocidad que lleva la descarga tardaría en total más de MAX_DESCARGA_S (se mira a partir de 20 s)."""
+    return segundos >= 20 and total > 0 and hecho > 0 and segundos * total / hecho > MAX_DESCARGA_S
+
+
 def instalar_ffmpeg(log, progreso):
     """ffmpeg.exe y ffprobe.exe en la carpeta "ffmpeg" junto al programa; se comprueba su SHA-256."""
     os.makedirs(FFMPEG_LOCAL, exist_ok=True)
     zip_tmp = os.path.join(FFMPEG_LOCAL, "descarga.zip")
     ultimo_error = None
-    for url, url_sumas in FUENTES_FFMPEG:
-        nombre = url.rsplit("/", 1)[1]
+
+    def de_github():
+        log("Buscando la última versión de ffmpeg (gyan.dev) en GitHub ...")
+        return _fuente_github_gyan()
+
+    def publicada(url, url_sumas):
+        return lambda: (url, _suma_publicada(url_sumas, url.rsplit("/", 1)[1]))
+    fuentes = [de_github] + [publicada(url, url_sumas) for url, url_sumas in FUENTES_FFMPEG]
+    for n, fuente in enumerate(fuentes):
+        ultima = n == len(fuentes) - 1
         try:
+            url, esperada = fuente()
             log(f"Descargando {url}")
-            esperada = _suma_publicada(url_sumas, nombre)
             suma = hashlib.sha256()
+            t0 = time.monotonic()
             with _abrir_url(url) as r, open(zip_tmp, "wb") as f:
                 total, hecho = int(r.headers.get("Content-Length") or 0), 0
                 while True:
@@ -306,6 +361,10 @@ def instalar_ffmpeg(log, progreso):
                     suma.update(bloque)
                     hecho += len(bloque)
                     progreso(hecho, total)
+                    segundos = time.monotonic() - t0
+                    if not ultima and demasiado_lenta(hecho, total, segundos):
+                        raise RuntimeError(f"va demasiado lenta ({hecho / 1024 / segundos:.0f} KB/s): "
+                                           "se prueba la siguiente")
             if suma.hexdigest() != esperada:
                 raise RuntimeError("la suma SHA-256 no coincide con la publicada")
             log("  Suma SHA-256 comprobada. Extrayendo ffmpeg.exe y ffprobe.exe ...")
@@ -428,12 +487,16 @@ class Instalador:
 
 
 def mensaje_componentes(modulos, ffmpeg):
+    """modulos: True (numpy y scipy, al abrir) o la lista de los que hay que instalar (el botón de la ventana)."""
     partes = []
     if modulos:
-        partes.append("numpy y scipy, para analizar el audio (unos 60 MB). Se instalan en una carpeta "
-                      "«.venv» junto al programa, sin tocar el Python del equipo.")
+        nombres = ["numpy", "scipy"] if modulos is True else list(modulos)
+        lista = ", ".join(nombres[:-1]) + (" y " if len(nombres) > 1 else "") + nombres[-1]
+        partes.append(lista + (", para analizar el audio (unos 60 MB)" if {"numpy", "scipy"} & set(nombres) else
+                               ", para arrastrar archivos a la ventana") +
+                      ". Se instalan en una carpeta «.venv» junto al programa, sin tocar el Python del equipo.")
     if ffmpeg:
-        partes.append("ffmpeg y ffprobe, para leer y escribir el audio (unos 110 MB, de gyan.dev). "
+        partes.append("ffmpeg y ffprobe, para leer y escribir el audio (unos 110 MB, la compilación de gyan.dev). "
                       "Se guardan en una carpeta «ffmpeg» junto al programa.")
     return ("Faltan componentes para que el programa funcione:\n\n• " + "\n• ".join(partes) +
             "\n\n¿Descargarlos ahora? Solo hace falta la primera vez.")
@@ -1298,9 +1361,31 @@ class App:
         # numpy demasiado viejo (sd.numpy_viejo) o scipy con el filtro de mediana roto (sd.scipy_mediana_rota; la
         # 1.15.1): por qué falla y cómo actualizarlo, al acabar la comprobación del arranque (_fin_dependencias_al_abrir)
 
+    def _modulos_por_instalar(self):
+        """Los módulos que «Descargar lo que falta» arregla instalándolos en el .venv del programa: los que faltan
+        (también tkinterdnd2, opcional) y, si esta ventana no va con ese .venv, los viejos o rotos (el .venv se pone al
+        día y la ventana se vuelve a abrir con él)."""
+        out = []
+        for dep in MODULOS:
+            estado = self.dependency_status.get(dep['key'])
+            if estado is None or estado.get('found'):
+                continue
+            if (estado.get('viejo') or estado.get('roto')) and con_el_venv():
+                continue        # cargados en esta ventana: se actualizan con ella cerrada (lo explica su aviso)
+            out.append(dep['key'])
+        return out
+
+    def _hay_que_descargar(self):
+        return bool(self._modulos_por_instalar()) or not ffmpeg_disponible()
+
     def _offer_downloads(self):
-        """Descarga ffmpeg si falta (numpy/scipy ya están: si faltaran, la GUI no habría llegado a abrirse)."""
-        if ffmpeg_disponible():
+        """Descarga lo que falte: los módulos de Python (en el .venv del programa) y ffmpeg. (1.4.35) Hasta la 1.4.34,
+        solo ffmpeg: numpy y scipy se daban por instalados porque sin ellos la ventana no se abría, pero desde la 1.4.33
+        scipy se carga al usarlo y sí se abría sin él: decía «Pulsa Descargar lo que falta» y el botón no hacía nada."""
+        modulos = self._modulos_por_instalar()
+        tareas = ([("Instalando " + ", ".join(modulos) + "...", instalar_modulos)] if modulos else []) + \
+                 ([] if ffmpeg_disponible() else [("Descargando ffmpeg...", instalar_ffmpeg)])
+        if not tareas:
             self._show_info("Nada que descargar", "Ya está todo lo necesario.")
             return
         ventana = tk.Toplevel(self.master)
@@ -1308,12 +1393,20 @@ class App:
 
         def fin(ok):
             ventana.grab_release()
+            if ok and modulos and not con_el_venv() and os.path.exists(VENV_PYW):
+                # esta ventana va con otro Python: se vuelve a abrir con el .venv, que ya tiene lo necesario
+                subprocess.Popen([VENV_PYW, os.path.abspath(__file__)],
+                                 env=dict(os.environ, SINCRO_GUI_RELANZADA="1"))
+                self.master.after(300, self.master.destroy)
+                return
+            importlib.invalidate_caches()       # lo recién instalado en el .venv de esta ventana se ve sin reabrirla
             self.check_dependencies()
             if ok:
-                self.status_text.set("ffmpeg descargado. Ya se puede sincronizar.")
+                self.status_text.set("Descargado lo que faltaba. Ya se puede sincronizar." + (
+                    " Para arrastrar archivos a la ventana, ciérrala y vuelve a abrirla."
+                    if "tkinterdnd2" in modulos else ""))
 
-        Instalador(ventana, mensaje_componentes(False, True),
-                   [("Descargando ffmpeg...", instalar_ffmpeg)], self._get_palette(), fin)
+        Instalador(ventana, mensaje_componentes(modulos, not ffmpeg_disponible()), tareas, self._get_palette(), fin)
         ventana.update_idletasks()
         try:
             x = self.master.winfo_rootx() + (self.master.winfo_width() - ventana.winfo_width()) // 2
@@ -1784,12 +1877,32 @@ class App:
         self.log_text.configure(yscrollcommand=log_scroll.set)
         self.log_text.grid(row=0, column=0, sticky="nsew")
         log_scroll.grid(row=0, column=1, padx=(6, 0), sticky="ns")
+        for desplazable in (self.tree, self.cortes_tree, self.log_text):
+            desplazable.bind("<MouseWheel>", self._rueda_interior)
 
         self._update_empty_hint()
 
     # ------------------------------------------------------------------
+    def _rueda_interior(self, event):
+        """(1.4.35) Encima de una lista o un texto con su propia barra (episodios, cortes, registro), la rueda los
+        desplaza a ellos mientras puedan; en su principio o su final, o si no tienen nada que desplazar, sigue con la
+        página. Hasta la 1.4.34, ahí la página no se movía y ellos solo cuando les sobraba contenido: la rueda se
+        quedaba parada en medio de la ventana. Va en el propio widget (antes que su clase) y corta el resto."""
+        pasos = int(-event.delta / 120)
+        if not pasos:
+            return "break"
+        try:
+            primero, ultimo = (float(x) for x in event.widget.yview())
+        except (tk.TclError, ValueError, TypeError):
+            return None
+        if (pasos < 0 and primero > 0.0) or (pasos > 0 and ultimo < 1.0):
+            event.widget.yview_scroll(pasos, "units")
+        else:
+            self.canvas.yview_scroll(pasos, "units")
+        return "break"
+
     def _on_mousewheel(self, event):
-        """La rueda desplaza la página salvo encima de listas y textos, que se desplazan solos."""
+        """La rueda desplaza la página salvo encima de listas y textos, que se desplazan solos (_rueda_interior)."""
         try:
             widget = self.master.winfo_containing(event.x_root, event.y_root)
         except (KeyError, tk.TclError):
@@ -1976,12 +2089,12 @@ class App:
             self.status_text.set(
                 "Aviso: faltan dependencias obligatorias: " + ", ".join(missing) +
                 (". Actualízalo como dice el aviso y vuelve a abrir el programa (el que ya está cargado no cambia)."
-                 if self.dependency_status.get('numpy', {}).get('viejo')
-                 or self.dependency_status.get('scipy', {}).get('roto') else
+                 if (self.dependency_status.get('numpy', {}).get('viejo')
+                     or self.dependency_status.get('scipy', {}).get('roto')) and con_el_venv() else
                  ". Pulsa «Descargar lo que falta» o instálalas y usa «Verificar de nuevo».")
             )
         if hasattr(self, 'descargar_button'):
-            self.descargar_button.config(state=tk.DISABLED if ffmpeg_disponible() else tk.NORMAL)
+            self.descargar_button.config(state=tk.NORMAL if self._hay_que_descargar() else tk.DISABLED)
         if hasattr(self, 'deps_resumen'):
             opcionales = [d['label'] for d in DEPENDENCIES + MODULOS if d.get('opcional')
                           and not self.dependency_status.get(d['key'], {}).get('found')]

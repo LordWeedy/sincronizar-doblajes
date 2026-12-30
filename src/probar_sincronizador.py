@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.34'
+VERSION = '1.4.35'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -1137,6 +1137,209 @@ def subs_voz_predeterminada(sd, np):
     return fallos
 
 
+def dependencias_descarga():
+    """(1.4.35; un compañero del usuario borró scipy sin querer: la ventana decía «Pulsa Descargar lo que falta» y el
+    botón no hacía nada) [(nombre, qué, fallos)]: sin scipy (o con su carpeta vacía) se ofrece descargarlo al abrir;
+    el botón instala los módulos que falten y ffmpeg; ffmpeg se baja primero de GitHub (gyan.dev iba a 53 KB/s) y una
+    fuente lenta deja paso a la siguiente. Sin red: la API, las descargas y los módulos que faltan son de mentira."""
+    import hashlib, io, types, zipfile
+    out = []
+    # 1) al abrir, en otro proceso: scipy oculto, o solo su carpeta vacía (un borrado a medias)
+    codigo = r"""
+import importlib.machinery as m, json, os, sys
+original = m.PathFinder.find_spec
+vacia = os.environ.get("CARPETA_VACIA")
+def buscar(cls, nombre, path=None, target=None):
+    if nombre == "scipy":
+        return original(nombre, [vacia] if vacia else [], target)
+    if nombre.startswith("scipy."):
+        return None
+    return original(nombre, path, target)
+if os.environ.get("OCULTAR_SCIPY"):
+    m.PathFinder.find_spec = classmethod(buscar)
+sys.argv = ["x"]
+import Sincronizar_Doblaje_Gui as gui
+print(json.dumps({"motor": gui.sd is not None, "error": gui.ERROR_IMPORT, "scipy": gui.check_module("scipy")["found"]}))
+"""
+    fallos = []
+    vacia = tempfile.mkdtemp(prefix="sin_scipy_")
+    os.makedirs(os.path.join(vacia, "scipy"))
+    for caso, entorno, esperado in (("con scipy", {}, (True, True)),
+                                    ("sin scipy", {"OCULTAR_SCIPY": "1"}, (False, False)),
+                                    ("con la carpeta de scipy vacía", {"OCULTAR_SCIPY": "1", "CARPETA_VACIA": vacia},
+                                     (False, False))):
+        try:
+            proc = subprocess.run([sys.executable, "-c", codigo], cwd=AQUI, capture_output=True, text=True,
+                                  timeout=120, env=dict(os.environ, SINCRO_GUI_RELANZADA="1", **entorno))
+            r = json.loads(proc.stdout.strip().splitlines()[-1])
+            if (r["motor"], r["scipy"]) != esperado:
+                fallos.append(f"{caso}: abre la ventana normal {r['motor']} (esperado {esperado[0]}), "
+                              f"scipy instalado {r['scipy']} (esperado {esperado[1]})")
+        except Exception as e:
+            fallos.append(f"{caso}: revienta ({type(e).__name__}: {e}) {locals().get('proc') and proc.stderr[-300:]}")
+    shutil.rmtree(vacia, ignore_errors=True)
+    out.append(("deps_sin_scipy", "sin scipy, o con su carpeta vacía, al abrir se ofrece descargarlo (no se abre la "
+                "ventana sin poder analizar)", fallos))
+    # 2) «Descargar lo que falta»: qué instala, según lo que falte y con qué Python va la ventana
+    fallos = []
+    try:
+        sys.path.insert(0, AQUI)
+        import Sincronizar_Doblaje_Gui as gui
+        antes = (gui.ffmpeg_disponible, gui.con_el_venv, gui.tk.Toplevel, gui.Instalador)
+        hay = lambda: {"found": True, "version": "1"}
+        todo = {"numpy": hay(), "scipy": hay(), "tkinterdnd2": hay()}
+        for caso, estados, ffmpeg, venv, modulos_esp, ffmpeg_esp in (
+                ("falta scipy", dict(todo, scipy={"found": False}), True, True, ["scipy"], False),
+                ("no falta nada", todo, True, True, [], False),
+                ("falta ffmpeg", todo, False, True, [], True),
+                ("falta tkinterdnd2 (opcional)", dict(todo, tkinterdnd2={"found": False}), True, True,
+                 ["tkinterdnd2"], False),
+                ("numpy viejo, la ventana va con el .venv", dict(todo, numpy={"found": False, "viejo": True}), True,
+                 True, [], False),
+                ("numpy viejo, la ventana va con otro Python", dict(todo, numpy={"found": False, "viejo": True}),
+                 True, False, ["numpy"], False),
+                ("faltan scipy y ffmpeg", dict(todo, scipy={"found": False}), False, True, ["scipy"], True)):
+            tareas = []
+
+            class Nada:
+                def __getattr__(self, nombre):
+                    return lambda *a, **k: 0
+            a = types.SimpleNamespace(dependency_status=estados, master=Nada(), _get_palette=lambda: {},
+                                      _show_info=lambda *x: tareas.append("nada que descargar"))
+            for nombre in ("_modulos_por_instalar", "_hay_que_descargar", "_offer_downloads"):
+                setattr(a, nombre, getattr(gui.App, nombre).__get__(a))
+            gui.ffmpeg_disponible, gui.con_el_venv = (lambda f=ffmpeg: f), (lambda v=venv: v)
+            gui.tk.Toplevel = lambda *x, **k: Nada()
+            gui.Instalador = lambda ventana, mensaje, ts, *x: tareas.extend(f for _, f in ts)
+            try:
+                a._offer_downloads()
+            finally:
+                gui.ffmpeg_disponible, gui.con_el_venv, gui.tk.Toplevel, gui.Instalador = antes
+            esperadas = ([gui.instalar_modulos] if modulos_esp else []) + ([gui.instalar_ffmpeg] if ffmpeg_esp else [])
+            if tareas != (esperadas or ["nada que descargar"]):
+                fallos.append(f"{caso}: hace {[getattr(t, '__name__', t) for t in tareas]}")
+            gui.ffmpeg_disponible, gui.con_el_venv = (lambda f=ffmpeg: f), (lambda v=venv: v)
+            try:
+                if a._modulos_por_instalar() != modulos_esp or a._hay_que_descargar() != bool(esperadas):
+                    fallos.append(f"{caso}: módulos {a._modulos_por_instalar()}, botón activo {a._hay_que_descargar()}")
+            finally:
+                gui.ffmpeg_disponible, gui.con_el_venv = antes[:2]
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("deps_boton_descargar", "«Descargar lo que falta» instala los módulos que faltan (en el .venv) y "
+                "ffmpeg; si no falta nada, lo dice", fallos))
+    # 3) ffmpeg: primero GitHub (con la suma de su API); si falla o va lenta, gyan.dev
+    fallos = []
+    try:
+        import Sincronizar_Doblaje_Gui as gui
+        mem = io.BytesIO()
+        with zipfile.ZipFile(mem, "w") as z:
+            z.writestr("ffmpeg-9.1-essentials_build/bin/ffmpeg.exe", b"ffmpeg de prueba")
+            z.writestr("ffmpeg-9.1-essentials_build/bin/ffprobe.exe", b"ffprobe de prueba")
+        zip_bytes = mem.getvalue()
+        suma = hashlib.sha256(zip_bytes).hexdigest()
+        api = json.dumps({"assets": [
+            {"name": "ffmpeg-9.1-essentials_build.7z", "digest": "sha256:" + "0" * 64,
+             "browser_download_url": "https://github.com/x/ffmpeg-9.1-essentials_build.7z"},
+            {"name": "ffmpeg-9.1-essentials_build.zip", "digest": "sha256:" + suma,
+             "browser_download_url": "https://github.com/x/ffmpeg-9.1-essentials_build.zip"}]}).encode()
+        gyan, gyan_sumas = gui.FUENTES_FFMPEG[0]
+
+        class Respuesta(io.BytesIO):
+            def __init__(self, datos, total=None, lenta=False):
+                super().__init__(datos)
+                self.headers = {"Content-Length": str(total or len(datos))}
+                self.lenta = lenta
+
+            def read(self, n=-1):
+                if self.lenta:
+                    reloj[0] += 25.0            # cada MB, 25 s: tardaría mucho más de 10 min
+                return super().read(n)
+        reloj = [0.0]
+        for caso, github_falla, github_lenta, usa_esp in (
+                ("GitHub va bien", False, False, "github"), ("la API de GitHub falla", True, False, "gyan"),
+                ("GitHub va lentísimo", False, True, "gyan")):
+            pedidas = []
+
+            def abrir(url, timeout=60, gf=github_falla, gl=github_lenta):
+                pedidas.append(url)
+                if url == gui.GITHUB_GYAN:
+                    if gf:
+                        raise OSError("sin respuesta")
+                    return Respuesta(api)
+                if url.startswith("https://github.com/x/"):
+                    return Respuesta(zip_bytes[:1 << 20], total=113 << 20, lenta=True) if gl else Respuesta(zip_bytes)
+                if url == gyan_sumas:
+                    return Respuesta(suma.encode())
+                if url == gyan:
+                    return Respuesta(zip_bytes)
+                raise OSError(f"no debería pedir {url}")
+            destino = tempfile.mkdtemp(prefix="ffmpeg_prueba_")
+            antes = (gui._abrir_url, gui.FFMPEG_LOCAL, time.monotonic, os.environ.get("PATH", ""))
+            gui._abrir_url, gui.FFMPEG_LOCAL = abrir, destino
+            time.monotonic = lambda: reloj[0]
+            try:
+                gui.instalar_ffmpeg(lambda m: None, lambda h, t: None)
+                bajado = [u for u in pedidas if u.endswith(".zip")]
+                if usa_esp == "github" and bajado != ["https://github.com/x/ffmpeg-9.1-essentials_build.zip"]:
+                    fallos.append(f"{caso}: baja {bajado}")
+                if usa_esp == "gyan" and bajado[-1:] != [gyan]:
+                    fallos.append(f"{caso}: baja {bajado}")
+                if sorted(os.listdir(destino)) != ["ffmpeg.exe", "ffprobe.exe"]:
+                    fallos.append(f"{caso}: deja {sorted(os.listdir(destino))}")
+            except Exception as e:
+                fallos.append(f"{caso}: revienta ({type(e).__name__}: {e}); pide {pedidas}")
+            finally:
+                gui._abrir_url, gui.FFMPEG_LOCAL, time.monotonic = antes[:3]
+                os.environ["PATH"] = antes[3]
+                shutil.rmtree(destino, ignore_errors=True)
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("deps_fuentes_ffmpeg", "ffmpeg se baja primero de GitHub (suma de su API); si falla o va lentísimo, "
+                "de gyan.dev", fallos))
+    # 4) (1.4.35; un compañero: «el scroll en la ventana principal, cuando está por el medio, no funciona») encima de una
+    # lista con su propia barra, la rueda la desplaza mientras pueda y, si no, sigue con la página; y las tres (episodios,
+    # cortes, registro) la tienen enganchada
+    fallos = []
+    try:
+        import Sincronizar_Doblaje_Gui as gui
+        for caso, vista, delta, lista_esp, pagina_esp in (
+                ("lista corta, rueda abajo", (0.0, 1.0), -120, 0, 1), ("lista corta, rueda arriba", (0.0, 1.0), 120, 0, -1),
+                ("lista larga arriba del todo, rueda abajo", (0.0, 0.5), -120, 1, 0),
+                ("lista larga abajo del todo, rueda abajo", (0.5, 1.0), -120, 0, 1),
+                ("lista larga arriba del todo, rueda arriba", (0.0, 0.5), 120, 0, -1),
+                ("lista larga por el medio, rueda arriba", (0.2, 0.7), 120, -1, 0)):
+            movido = {"lista": 0, "página": 0}
+            w = types.SimpleNamespace(yview=lambda v=vista: v,
+                                      yview_scroll=lambda n, u: movido.__setitem__("lista", movido["lista"] + n))
+            a = types.SimpleNamespace(canvas=types.SimpleNamespace(
+                yview_scroll=lambda n, u: movido.__setitem__("página", movido["página"] + n)))
+            r = gui.App._rueda_interior(a, types.SimpleNamespace(widget=w, delta=delta))
+            if (movido["lista"], movido["página"]) != (lista_esp, pagina_esp) or r != "break":
+                fallos.append(f"{caso}: lista {movido['lista']}, página {movido['página']}, devuelve {r}")
+        codigo = r"""
+import json, sys
+sys.argv = ["x"]
+import Sincronizar_Doblaje_Gui as gui
+gui.actualizador = None
+root = gui.tk.Tk()
+root.withdraw()
+app = gui.App(root, dnd=False)
+print(json.dumps({n: bool(getattr(app, n).bind("<MouseWheel>")) for n in ("tree", "cortes_tree", "log_text")}))
+root.destroy()
+"""
+        proc = subprocess.run([sys.executable, "-c", codigo], cwd=AQUI, capture_output=True, text=True, timeout=120,
+                              env=dict(os.environ, SINCRO_GUI_RELANZADA="1"))
+        enganchadas = json.loads(proc.stdout.strip().splitlines()[-1])
+        if not all(enganchadas.values()):
+            fallos.append(f"sin la rueda enganchada: {[n for n, v in enganchadas.items() if not v]}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("rueda_encadenada", "encima de una lista con su barra, la rueda la desplaza mientras pueda y luego "
+                "sigue con la página", fallos))
+    return out
+
+
 def pruebas_sueltas(carpeta=CARPETA):
     """Comprobaciones de funciones sueltas del motor, sin fabricar nada: [(nombre, qué, fallos)]; fallos None: no se ha
     probado (necesita un vídeo de la carpeta de pruebas y no hay carpeta)."""
@@ -1242,6 +1445,72 @@ def pruebas_sueltas(carpeta=CARPETA):
             fallos.append("sin nada que escuchar sigue habiendo lista")
     out.append(("lista_vlc", "la lista de saltos para VLC: lo de revisar primero, el corte en el tiempo del resultado "
                  "y junto a su relleno, sin avisos ninguna", fallos))
+    # (1.4.35; avisos que pedían escucharse y no salían en la lista: la música desplazada de un 1x02, los trozos
+    # corregidos con los golpes de un 2x01) todo aviso con minutos entra, cada uno en su reloj (los del doblaje, con el
+    # mapa: +3 s desde el minuto 1), y también los trozos movidos al contrastar, que van en el cuerpo del informe; uno
+    # largo, por su principio y su final; los «a la par» no
+    fallos = []
+    with tempfile.TemporaryDirectory(prefix="lista_vlc_todos_") as d:
+        informe = os.path.join(d, "x_informe.txt")
+        mapa = '{"pre": 0.0, "k": 0.0, "L": [0.0, 3.0], "inicios": [0.0, 60.0], "fines": [60.0, 300.0], "vel": [1, 1]}'
+        with open(informe, "w", encoding="utf-8") as f:
+            f.write("Contraste con el original: dentro del doblaje NO va a la par de la guía (...); se corrige por "
+                    "trozos:\n"
+                    "     2:00.00-2:10.00 del doblaje: a la par de la guía (5 ventanas)\n"
+                    "Contraste con los golpes (disparos, impactos: ...): se corrige, con 1 cortes nuevos en sus "
+                    "silencios:\n"
+                    "     1:30.00-1:36.00 del doblaje: iba 473 ms tarde (2 ventanas)\n"
+                    "Detalle de los avisos:\n"
+                    "    · 1:20.00-1:30.00: música desplazada +0.9 s en el doblaje, no se corta; conviene escucharlo\n"
+                    "    · principio del doblaje (1:10.00-1:12.00) colocado con su sonido, 1,5 s distinto de la "
+                    "imagen\n"
+                    "    · 12 cortes sin silencio claro (de 1:10.00 a 4:00.00, en la lista de cortes): conviene "
+                    "escuchar alguno\n"
+                    "    · tramo 2 (2:20.00-2:25.00): desfase residual +60 ms\n"
+                    "    · subtítulo s.srt: 2:40.00-2:45.00 devueltos a su sitio solo por la voz\n"
+                    "    · 3:20.00-4:00.00: música desplazada -1.2 s en el doblaje, no se corta; conviene escucharlo\n"
+                    "    · el sonido del doblaje iba descolocado en algunos trozos según los golpes de los efectos "
+                    "(hasta 473 ms); se ha corregido, conviene comprobarlo\n"
+                    "Avisos: \n  - lo que sea\n"
+                    f"Mapa: {mapa}\n")
+        try:
+            puntos = sd.puntos_a_revisar(informe)
+            t0s = sorted(round(q[0], 2) for q in puntos)
+            # (principio colocado y resumen de cortes 73; música 80; golpes 93; tramo 140; subtítulo 160; la música
+            # larga, 200 y 240)
+            if t0s != [73.0, 73.0, 80.0, 93.0, 140.0, 160.0, 200.0, 240.0]:
+                fallos.append(f"puntos en {t0s} s")
+            golpes = [q for q in puntos if round(q[0], 2) == 93.0]
+            if not golpes or round(golpes[0][1], 2) != 99.0 or "473 ms tarde" not in golpes[0][2]:
+                fallos.append(f"el trozo de los golpes: {golpes}")
+        except Exception as e:
+            fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("lista_vlc_todos", "todo aviso con minutos va a la lista para VLC, en su reloj, y también los trozos "
+                "corregidos al contrastar", fallos))
+    # (1.4.35) el resumen de muchos cortes sin silencio da los minutos de sus cortes, del doblaje: en «Avisos:», al vídeo
+    # final con el mapa, como un corte suelto (hasta la 1.4.34 se tomaban por del resultado)
+    claro = sd.aviso_claro("12 cortes sin silencio claro (de 1:10.00 a 4:00.00, en la lista de cortes): conviene "
+                           "escuchar alguno", dict(pre=0.0, k=0.0, L=[0.0, 3.0], inicios=[0.0, 60.0],
+                                                   fines=[60.0, 300.0], vel=[1, 1]))
+    out.append(("avisos_resumen_cortes", "el resumen de cortes sin silencio, con los minutos del vídeo final",
+                [] if claro.startswith("12 cortes en el castellano donde no hay silencio (de 1:13 a 4:03)")
+                else [f"sale «{claro}»"]))
+    # (1.4.35; a cada episodio de Roswell había que ponerle a mano «Castellano» al subtítulo) el .srt suelto se muxea con
+    # el título de la pista de audio (--mux-titulo), y el motor se lo pasa al muxear
+    fallos = []
+    with tempfile.TemporaryDirectory(prefix="titulo_srt_") as d:
+        salida = os.path.join(d, "Serie 1x01_[es-ES]_SYNC.mka")
+        open(os.path.splitext(salida)[0] + ".srt", "w", encoding="utf-8").write("1\n00:00:01,000 --> 00:00:02,000\nHola\n")
+        try:
+            subs = sd.subs_para_muxear(os.path.join(d, "no_existe.mkv"), salida, "es-ES", pistas=[], titulo="Castellano")
+            if [(s["idioma"], s["titulo"], s["pred"]) for s in subs] != [("es-ES", "Castellano", False)]:
+                fallos.append(f"sale {[(s['idioma'], s['titulo'], s['pred']) for s in subs]}")
+        except Exception as e:
+            fallos.append(f"revienta ({type(e).__name__}: {e})")
+    if "subs_para_muxear(es_path, salida, args.mux_idioma, titulo=args.mux_titulo)" not in \
+            open(os.path.join(AQUI, "sincronizar_doblaje.py"), encoding="utf-8").read():
+        fallos.append("el motor no le pasa el título al muxear")
+    out.append(("titulo_subtitulo_suelto", "el .srt suelto se muxea con el título de la pista («Castellano»)", fallos))
     # (1.4.19) la autocomprobación de las uniones con el original (medida_union, autocomprobar_uniones): un relleno de
     # 8 a 12 s del resultado y su final junto al castellano; cada cosa sale con sus dos medidas, y sola con una no
     fallos, fs_ = [], 8000
@@ -2557,6 +2826,7 @@ def pruebas_sueltas(carpeta=CARPETA):
     except Exception as e:
         fallos.append(f"revienta ({type(e).__name__}: {e})")
     out.append(("parejas", "la ventana empareja por episodio, o a mano, sin perder archivos", fallos))
+    out += dependencias_descarga()
     # (1.4.29; Sissi 3, DVD-Rip con el castellano frente a un Blu-ray de otro montaje: el desfase subía y bajaba plano a
     # plano, salieron 21 min con el audio original y 74 trozos de castellano quitados, y nada lo decía claro) otro_montaje
     # con mapas fabricados: los del mismo montaje (cortes hacia un lado, saltos de la velocidad variable, metraje de más y

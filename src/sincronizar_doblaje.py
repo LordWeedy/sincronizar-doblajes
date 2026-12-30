@@ -88,7 +88,7 @@ butter, fftconvolve, resample_poly, sosfilt, sosfiltfilt = (
     _de_scipy("scipy.signal", n) for n in ("butter", "fftconvolve", "resample_poly", "sosfilt", "sosfiltfilt"))
 sp_fft = _ModuloScipy("scipy.fft")
 
-VERSION = '1.4.34'
+VERSION = '1.4.35'
 
 
 def _version_programa():
@@ -3593,6 +3593,12 @@ AVISOS_CLAROS = [
                "molesta"),
 ]
 AVISOS_CLAROS = [(re.compile(r.replace("{T}", _T)), f) for r, f in AVISOS_CLAROS]
+# Los minutos de un aviso que van en tiempo del doblaje (los demás ya son del resultado). Los usan la lista «Avisos:»
+# (aviso_claro) y la lista para VLC (puntos_a_revisar), para que las dos lleven cada minuto al mismo sitio. (1.4.35: el
+# resumen de muchos cortes sin silencio da los de sus cortes, del doblaje, y se tomaba por del resultado)
+DEL_DOBLAJE = [re.compile(r) for r in (rf"{_T}-{_T} del doblaje", rf"del doblaje \({_T}-{_T}\)",
+                                       rf"entre {_T} y {_T} del doblaje", rf"{_T} hasta el final del doblaje",
+                                       rf"^corte {_T}", rf"cortes sin silencio claro \(de {_T} a {_T}")]
 
 
 def aviso_claro(aviso, mapa=None, escala=1.0):
@@ -3602,11 +3608,13 @@ def aviso_claro(aviso, mapa=None, escala=1.0):
     # (aquí, al resultado del montaje; al vídeo final, con escala, en la pasada de abajo, que los vuelve a leer todos)
     fin = ((lambda x, arriba=False: minuto(mapear(_s(x), mapa), arriba)) if mapa else
            (lambda x, arriba=False: minuto(_s(x), arriba)))
-    a = re.sub(rf"{_T}-{_T} del doblaje", lambda m: f"{fin(m[1])}-{fin(m[2], True)}", aviso)
-    a = re.sub(rf"del doblaje \({_T}-{_T}\)", lambda m: f"del doblaje ({fin(m[1])}-{fin(m[2], True)})", a)
-    a = re.sub(rf"entre {_T} y {_T} del doblaje", lambda m: f"entre {fin(m[1])} y {fin(m[2], True)}", a)
-    a = re.sub(rf"{_T} hasta el final del doblaje", lambda m: f"{fin(m[1])} hasta el final", a)
-    a = re.sub(rf"^corte {_T}", lambda m: f"corte {fin(m[1])}", a)
+    # (los de DEL_DOBLAJE, en su orden)
+    a = re.sub(DEL_DOBLAJE[0], lambda m: f"{fin(m[1])}-{fin(m[2], True)}", aviso)
+    a = re.sub(DEL_DOBLAJE[1], lambda m: f"del doblaje ({fin(m[1])}-{fin(m[2], True)})", a)
+    a = re.sub(DEL_DOBLAJE[2], lambda m: f"entre {fin(m[1])} y {fin(m[2], True)}", a)
+    a = re.sub(DEL_DOBLAJE[3], lambda m: f"{fin(m[1])} hasta el final", a)
+    a = re.sub(DEL_DOBLAJE[4], lambda m: f"corte {fin(m[1])}", a)
+    a = re.sub(DEL_DOBLAJE[5], lambda m: f"cortes sin silencio claro (de {fin(m[1])} a {fin(m[2], True)}", a)
     # (todos, ya del resultado: al vídeo final con escala y sin centésimas, los trozos hacia fuera; en una sola pasada,
     # que con escala leer dos veces el mismo minuto lo llevaba dos veces)
     a = re.sub(rf"{_T}-{_T}|(?<![\d:.]){_T}(?!\d)",
@@ -10455,9 +10463,10 @@ def codificacion_texto(ruta):
         return "windows-1252"
 
 
-def subs_para_muxear(es_path, out_path, idioma, pistas=None):
+def subs_para_muxear(es_path, out_path, idioma, pistas=None, titulo=""):
     """Subtítulos ya ajustados que acompañan al audio sincronizado, en el orden en que se muxean: los que traía el
-    doblaje (con su idioma, título y marcas) y el .srt suelto que se le dio (idioma del muxeado)."""
+    doblaje (con su idioma, título y marcas) y el .srt suelto que se le dio (idioma y título del muxeado: titulo, el
+    de la pista de audio; hasta la 1.4.34 iba sin título y había que ponérselo a mano)."""
     try:
         pistas = pistas_sub_doblaje(es_path) if pistas is None else pistas
     except Exception:
@@ -10470,7 +10479,8 @@ def subs_para_muxear(es_path, out_path, idioma, pistas=None):
                             forz=s["forz"], cod=codificacion_texto(ruta)))
     suelto = os.path.splitext(out_path)[0] + ".srt"
     if os.path.exists(suelto):
-        out.append(dict(ruta=suelto, idioma=idioma, titulo="", pred=False, forz=False, cod=codificacion_texto(suelto)))
+        out.append(dict(ruta=suelto, idioma=idioma, titulo=titulo, pred=False, forz=False,
+                        cod=codificacion_texto(suelto)))
     return out
 
 
@@ -14197,7 +14207,45 @@ def puntos_a_revisar(informe):
         if m:
             t = mapear(_seg(m[1]), mapa)
             puntos.append((t, t, texto, revisar))
+            continue
+        # (1.4.35) cualquier otro aviso con minutos, cada uno en su reloj (DEL_DOBLAJE): hasta la 1.4.34 se quedaban
+        # fuera los de música desplazada, los principios y finales colocados con su sonido, las correcciones, los
+        # tramos con desfase residual, los subtítulos devueltos... aunque pidieran escucharlos
+        tramo = tramo_del_aviso(cuerpo, mapa, esc)
+        if tramo is None:
+            continue
+        o0, o1 = tramo
+        if re.match(r"\d+ cortes sin silencio claro", cuerpo):      # (el primero; la lista de cortes dice el resto)
+            puntos.append((o0, o0, texto, revisar))
+        else:
+            puntos += ([(o0, o1, texto, revisar)] if o1 - o0 <= REVISAR_RELLENO else
+                       [(o0, o0, "principio: " + texto, revisar), (o1, o1, "final: " + texto, revisar)])
+    # (1.4.35) los trozos que se han movido al contrastar (con el original, con las voces, con los golpes): su aviso es
+    # uno solo y sin minutos («... en algunos trozos ...; conviene comprobarlo»), y los trozos van en el informe,
+    # «  a-b del doblaje: iba N ms tarde (...)». Los «a la par» no se han movido
+    for x in lineas:
+        m = re.match(rf"\s+{_T}-{_T} del doblaje: iba (\d+ ms (?:tarde|adelantado).*)$", x)
+        if m:
+            o0, o1 = mapear(_s(m[1]), mapa), mapear(_s(m[2]), mapa)
+            que = "trozo corregido: iba " + m[3]
+            puntos += ([(o0, o1, que, False)] if o1 - o0 <= REVISAR_RELLENO else
+                       [(o0, o0, "principio del " + que, False), (o1, o1, "final del " + que, False)])
     return sorted(puntos, key=lambda q: (not q[3], q[0]))
+
+
+def tramo_del_aviso(aviso, mapa, esc=1.0):
+    """(desde, hasta) en s del vídeo final del primer trozo (o minuto) que nombra el aviso, o None si no nombra ninguno.
+    Los del doblaje (DEL_DOBLAJE) se llevan con el mapa del informe (con la referencia fija, ya el del vídeo final); los
+    demás, del resultado, con esc (escala_final), como en puntos_a_revisar."""
+    for patron in DEL_DOBLAJE:
+        m = patron.search(aviso)
+        if m:
+            t = [mapear(_s(g), mapa) for g in m.groups() if g]
+            return t[0], max(t)
+    m = re.search(rf"{_T}-{_T}|(?<![\d:.]){_T}(?!\d)", aviso)
+    if not m:
+        return None
+    return (_s(m[1]) * esc, _s(m[2]) * esc) if m[1] is not None else (_s(m[3]) * esc, _s(m[3]) * esc)
 
 
 def tramos_de_escucha(puntos):
@@ -14662,7 +14710,7 @@ def main():
                 return ", vídeo muxeado ya existía"
             forz = ruta_forzados(salida) if (args.forzados or args.forzados_vo) and \
                 os.path.exists(ruta_forzados(salida)) else None
-            subs = subs_para_muxear(es_path, salida, args.mux_idioma)
+            subs = subs_para_muxear(es_path, salida, args.mux_idioma, titulo=args.mux_titulo)
             audios = [] if args.solo_pista_principal else audios_para_muxear(es_path, salida)
             linea = muxear(en_path, salida, mkv, args.mux_idioma, args.mux_titulo, titulo_video=titulo_video,
                            forzados=forz, forz_titulo=args.forz_titulo, subtitulos=subs, audios=audios,
