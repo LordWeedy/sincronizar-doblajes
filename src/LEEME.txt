@@ -518,6 +518,16 @@ se comprueba cada trozo igual. Si ni así se puede (o el doblaje no tiene vídeo
 el audio), lo movido con pocas ventanas sale en "Avisos:" para escucharlo. En El increíble Hulk
 3x09, diez ventanas de -32 a -107 ms partían el episodio en -69 y -38 ms sin que nada lo
 comprobara ni lo avisara.
+Desde la 1.4.37:
+- Una ventana del contraste con el máximo en el borde de la búsqueda (a 0,6 s justos) no cuenta como
+  medida: el parecido seguía subiendo hacia fuera, así que no era un pico (como ya pasaba con las
+  voces). En un Hulk, dos ventanas así hacían un trozo de casi un minuto "600 ms tarde" entre ventanas
+  que decían +200, y el castellano salía 0,8 s adelantado.
+- Un trozo corregido con pocas ventanas que se aparta de la guía lo mismo que un trozo firme de al lado
+  (a menos de 40 ms) lo confirma ese vecino, y la imagen ya no lo mueve ("lo confirma el trozo firme de
+  al lado"). Donde la imagen del doblaje va con su castellano, confirmaría a los dos; si los separa, es
+  que no va con él: en esos AVI la imagen va con la versión original y no con el castellano, y movía
+  unos 220 ms trozos que estaban bien.
 El aviso de que el castellano no iba a la par dice ahora lo que es: que el castellano y la versión
 original que trae el archivo no van a la par entre ellos (no que el castellano vaya mal con su
 imagen, que puede ir bien).

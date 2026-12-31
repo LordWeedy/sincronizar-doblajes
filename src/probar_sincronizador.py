@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.36'
+VERSION = '1.4.37'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -3244,6 +3244,50 @@ def pruebas_sueltas(carpeta=CARPETA):
     out.append(("contraste_con_la_imagen", "con guía, lo que el contraste corrige con pocas ventanas lo confirma la "
                 "imagen del doblaje (descontado lo que se aparta de su sonido): si lo contradice, va donde ella; sin "
                 "imagen, un trozo suelto entre dos iguales va como ellos; lo firme no se toca", fallos))
+    # (1.4.37; El increíble Hulk 2x03: en esos AVI la imagen va con la guía inglesa, no con el castellano, y movía 215 ms
+    # un trozo de 6 ventanas que decía lo mismo que el firme de al lado) la imagen, con la guía en todo el episodio (y 50
+    # ms de su sonido); el castellano, +0,22 s de la guía en el trozo firme 0-100 s y +0,20 en el de 6 ventanas 100-130
+    fallos = []
+    try:
+        tm_v = np.arange(1.0, 600.0, 2.5)
+        cambios_v = (tm_v, np.ones(len(tm_v)), tm_v + 1.0 + 0.05, np.ones(len(tm_v)))
+        cortes_v = [dict(c=c, q0=c - 0.1, q1=c + 0.1, suelo=-60.0) for c in (100.0, 130.0, 300.0)]
+        for nombre_v, d_v, esperado_v in (("dice lo mismo que el firme de al lado (+0,22)", 0.20, 1.20),
+                                          ("se aparta del firme de al lado", 0.34, 1.00)):
+            partes_v = [(0.0, 100.0, 0.22, 15, None), (100.0, 130.0, d_v, 6, None), (130.0, 300.0, 0.0, 30, None),
+                        (300.0, 600.0, 0.0, 50, None)]
+            nL, nc, fijos_v, av_v = sd.arbitrar_con_imagen([1.22, 1.0 + d_v, 1.0, 1.0], cortes_v,
+                                                           dict(estado="corregido", partes=partes_v, dudas=[]), 600.0,
+                                                           cambios_v, lambda *a, **k: None)
+            ini_v, fin_v = sd.limites(nc, nL, 600.0)
+            nivel_v = next(l_ for l_, a_, b_ in zip(nL, ini_v, fin_v) if a_ <= 115.0 < b_)
+            if abs(nivel_v - esperado_v) > 0.003:
+                fallos.append(f"{nombre_v}: el trozo 100-130 s va a {nivel_v:.3f} (se esperaba {esperado_v:.3f})")
+            if (esperado_v == 1.20) == bool(fijos_v or av_v):
+                fallos.append(f"{nombre_v}: colocados con la imagen {fijos_v}, avisos {av_v}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("contraste_vecino_firme", "un trozo del contraste con pocas ventanas que dice lo mismo que el trozo firme "
+                "de al lado no lo mueve la imagen; si se aparta de él, sí", fallos))
+    # (1.4.37; El increíble Hulk 2x03: dos ventanas en -600 ms justos, el borde de la búsqueda, hacían un trozo de 53 s
+    # «600 ms tarde») una onda lenta (10 s) que el original tiene 1 s más tarde: a ±0,6 s el parecido sigue subiendo hasta
+    # el borde y no es un pico; 0,3 s más tarde sí se mide
+    fallos = []
+    try:
+        t_b = np.arange(0.0, 60.0, 1.0 / sd.AR)
+        onda = lambda t: np.sin(2 * np.pi * t / 10.0).astype(np.float32)
+        for retraso_b, esperado_b in ((1.0, None), (0.3, 300.0)):
+            _, pk_b, fz_b = sd.medir_contraste([(onda(t_b), onda(t_b - retraso_b))], [(20.0, 0.0)])
+            if esperado_b is None and (np.isfinite(pk_b[0]) or fz_b[0] > 0):
+                fallos.append(f"con el original {retraso_b:.1f} s más tarde mide {pk_b[0]:+.0f} ms (fuerza {fz_b[0]:.2f}): "
+                              "un máximo en el borde de la búsqueda no es un pico")
+            if esperado_b is not None and not (np.isfinite(pk_b[0]) and abs(pk_b[0] - esperado_b) <= 2):
+                fallos.append(f"con el original {retraso_b:.1f} s más tarde mide {pk_b[0]:+.0f} ms (se esperaba "
+                              f"{esperado_b:+.0f})")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("contraste_pico_en_el_borde", "en el contraste, una ventana con el máximo en el borde de la búsqueda no "
+                "cuenta como medida", fallos))
     # (1.4.32; El increíble Hulk 3x09: ningún trozo del contraste llegaba a 8 ventanas, la imagen no se podía calibrar y
     # nada lo comprobaba ni lo avisaba) sin trozos firmes, la imagen se calibra con todas las ventanas buenas juntas; si
     # ni así, se avisa de lo movido con poca medida. Episodio fabricado de 600 s, cambios de plano cada 2,5 s y la imagen

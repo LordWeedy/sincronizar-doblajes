@@ -88,7 +88,7 @@ butter, fftconvolve, resample_poly, sosfilt, sosfiltfilt = (
     _de_scipy("scipy.signal", n) for n in ("butter", "fftconvolve", "resample_poly", "sosfilt", "sosfiltfilt"))
 sp_fft = _ModuloScipy("scipy.fft")
 
-VERSION = '1.4.36'
+VERSION = '1.4.37'
 
 
 def _version_programa():
@@ -6857,14 +6857,21 @@ CONTRASTE_CORTO = 0.5            # parecido que tiene que dar la única ventana 
 CONTRASTE_DUDA = 20.0            # s: si el cambio de un corte nuevo puede estar en cualquier punto de un hueco así (sin
                                  # ventanas buenas de ningún lado), se avisa: va en su silencio más largo, pero no se sabe
 CONTRASTE_DUDA_SALTO = 0.040     # s: ...solo si el salto se notaría de caer en otro sitio (22 ms en el 6x04, no)
+# Un máximo en el borde de la búsqueda no es un pico: el parecido sigue subiendo hacia fuera y el de verdad, si lo hay,
+# está más lejos (como en las voces, pico_voz). El increíble Hulk 2x03 (1.4.37): dos ventanas en ±600 ms justos, las
+# únicas del episodio, hacían un trozo de 53 s «600 ms tarde» entre ventanas que decían +200; el castellano salía 0,83 s
+# adelantado y el usuario lo oyó
+CONTRASTE_BORDE = 0.04           # s
 
 
 def curvas_contraste(x, y, ventanas, largo=CONTRASTE_VENTANA[0], busca=CONTRASTE_BUSCA):
     """Para cada ventana (desde, desfase) en s: el parecido de x[desde, desde + largo] (mono a AR, tiempo del doblaje)
     con y (mono a AR, tiempo del resultado sin el retraso del original, como en ventanas_sonido) donde la pone el
     desfase, ±busca. Devuelve (curvas [ventana, ms]: el máximo de cada ms, desplazamiento del pico en ms afinado (nan si
-    la ventana no se puede medir)). Positivo: en el original suena más tarde de donde lo pone el desfase."""
+    la ventana no se puede medir, o tiene el máximo en el borde de la búsqueda: CONTRASTE_BORDE)). Positivo: en el
+    original suena más tarde de donde lo pone el desfase."""
     W, B, M = int(largo * AR), int(busca * AR), AR // 1000
+    borde = int(CONTRASTE_BORDE * AR)
     nb = int(round(busca * 1000))
     N = 1 << int(np.ceil(np.log2(W + 2 * B)))
     curvas = np.zeros((len(ventanas), 2 * nb + 1), np.float32)
@@ -6881,6 +6888,8 @@ def curvas_contraste(x, y, ventanas, largo=CONTRASTE_VENTANA[0], busca=CONTRASTE
         cs = np.concatenate(([0.0], np.cumsum(b ** 2)))
         c = c / (np.sqrt(np.maximum(cs[W:W + 2 * B + 1] - cs[:2 * B + 1], 1e-18)) * na)
         k = int(np.argmax(c))
+        if min(k, 2 * B - k) <= borde:
+            continue
         d = 0.0
         if 0 < k < 2 * B:
             den = c[k - 1] - 2 * c[k] + c[k + 1]
@@ -8171,6 +8180,12 @@ IMAGEN_TOLERANCIA = 0.06     # s: lo que diga la imagen a menos de esto de lo co
 CORTES_CALIBRAR = 10         # cambios de plano en trozos firmes para saber cuánto se aparta la imagen de su sonido
 ISLA_MIN = 0.10              # s: un trozo sin imagen que se aparta esto de sus dos vecinos...
 ISLA_VECINOS = 0.04          # s: ...que no se apartan entre sí más que esto, va como ellos
+# Un trozo con pocas ventanas que se aparta de la guía lo mismo que un trozo firme de al lado (a menos de
+# CONTRASTE_VECINO) lo confirma ese vecino: la imagen no lo mueve. Donde la imagen del doblaje va con su castellano, los
+# confirmaría a los dos; si los separa, es que no va con él. El increíble Hulk 2x03 (1.4.37): en esos AVI la imagen va con
+# la guía inglesa, no con el castellano (de -209 a +175 ms según el trozo firme), y movía 215 ms un trozo de 6 ventanas
+# que decía +199, como el firme de al lado (+221); el castellano salía adelantado y el usuario lo oyó
+CONTRASTE_VECINO = 0.04      # s
 
 
 def avisos_poca_medida(partes, de="el castellano"):
@@ -8260,6 +8275,13 @@ def arbitrar_con_imagen(L, cortes, contraste, dur, cambios, p):
         if not debil[i]:
             continue
         v = info[i][3]
+        vecino = next((info[j] for j in (i - 1, i + 1) if 0 <= j < len(L) and firme[j]
+                       and abs(info[j][2] - info[i][2]) <= CONTRASTE_VECINO), None)
+        if vecino is not None:
+            fiable[i] = True
+            p(f"  {mmss(ini[i])}-{mmss(fin[i])} del doblaje ({v} ventanas): lo confirma el trozo firme de al lado "
+              f"({vecino[2] * 1000:+.0f} ms, {vecino[3]} ventanas); la imagen no lo mueve")
+            continue
         if len(por_seg[i]) >= IMAGEN_CORTES_TROZO:
             objetivo = float(np.median(por_seg[i])) - c
             fiable[i] = True
