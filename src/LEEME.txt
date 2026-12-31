@@ -115,6 +115,13 @@ explica qué hace.)
    VLC y de las correcciones a mano son los del vídeo final (antes iban al ritmo del doblaje: con un
    PAL, al final de un episodio casi 2 minutos antes). Los "del resultado" de las líneas de la
    medida del informe siguen siendo los del montaje; el informe lo dice ("Tiempos del resultado:").
+   Con "Leer la imagen solo donde haga falta (más rápido)" (desmarcada de serie; desde la 1.4.36),
+   cuando el doblaje trae la versión original (la guía) y encaja en casi todo el episodio, la imagen
+   solo se lee en los trozos que la necesitan: los que el audio no puede medir (con un minuto a cada
+   lado) y los que el contraste ha corregido con pocas medidas (con un poco de los de al lado para
+   calibrar). Con una RAW pesada (HEVC de 10 bits, que muchas gráficas no leen) ahorra mucho tiempo.
+   Lo que no hace es repasar con la imagen el resto del episodio (escenas en otro orden y cosas así),
+   igual que cuando la guía encaja en todo. El informe lo dice ("Imagen solo donde hace falta").
 4. Mira primero los avisos "REVISAR" (algo puede estar mal); los demás puntos en naranja conviene
    escucharlos. Para no tener que buscarlos, junto al .mkv (o al audio, si no se muxea) queda
    "... - revisar.xspf": una lista para VLC con un trozo por cada punto (de 4 s antes a 8 s

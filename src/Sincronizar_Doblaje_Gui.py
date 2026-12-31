@@ -44,7 +44,7 @@ import zlib
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = '1.4.35'
+VERSION = '1.4.36'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 # el icono de las ondas (pedido del usuario, 29-10-2026), en la esquina de la ventana y en la barra de tareas
 ICONO = os.path.join(AQUI, "Sync_Master.ico")
@@ -1310,6 +1310,7 @@ class App:
         self.cortes_whisper = tk.BooleanVar(value=False)   # recortes y uniones comprobados con Whisper
         self.limpiar = tk.BooleanVar(value=False)     # VHS: quitar el ruido de la cinta del castellano (limpiar_vhs)
         self.mantener_original = tk.BooleanVar(value=False)  # --mantener-original: el vídeo original no se toca
+        self.imagen_parcial = tk.BooleanVar(value=False)    # --imagen-parcial: con guía, la imagen solo donde haga falta
         self.solo_video = tk.BooleanVar(value=False)  # --solo-video: tras muxear y verificar, solo queda el MKV
         self.decodificar = tk.StringVar(value="cpu")      # clave de sd.DECODIFICADORES
         self.formato = tk.StringVar(value="flac")         # clave de FORMATOS_AUDIO
@@ -1765,6 +1766,13 @@ class App:
                   "juntar doblajes de varios archivos: se hace el primero y el vídeo que sale se usa como RAW "
                   "del segundo.\nSin marcar: si el doblaje va a otra velocidad, se ajusta la velocidad del "
                   "vídeo, sin perder calidad.", self._get_palette, ancho=520)
+        cb = ttk.Checkbutton(sinc, text="Leer la imagen solo donde haga falta (más rápido)", variable=self.imagen_parcial)
+        cb.grid(row=7, column=0, sticky="w")
+        Globo(cb, "Cuando el doblaje trae la versión original (la guía) y encaja en casi todo el episodio, lee la "
+                  "imagen solo en los trozos que la necesitan, en vez de los dos vídeos enteros. Con una RAW pesada "
+                  "(HEVC de 10 bits, que la gráfica no lee) ahorra mucho tiempo.\nLo que no hace es repasar con la "
+                  "imagen el resto del episodio (escenas en otro orden y cosas así), igual que cuando la guía encaja "
+                  "en todo. Sin marcar, como siempre.", self._get_palette, ancho=520)
 
         mux = grupo(2, "Muxeado")
         cb = ttk.Checkbutton(mux, text="Muxear en la RAW, como primer audio", variable=self.muxear)
@@ -2633,7 +2641,7 @@ class App:
                            ("canales", self.canales), ("kbps", self.kbps),
                            ("mux_idioma", self.mux_idioma), ("mux_titulo", self.mux_titulo),
                            ("plantilla", self.plantilla), ("mantener_original", self.mantener_original),
-                           ("solo_video", self.solo_video)):
+                           ("solo_video", self.solo_video), ("imagen_parcial", self.imagen_parcial)):
             if clave in a:
                 try:
                     var.set(a[clave])
@@ -2656,7 +2664,8 @@ class App:
                            "canales": self.canales.get(), "kbps": self.kbps.get(),
                            "mux_idioma": self.mux_idioma.get(),
                            "mux_titulo": self.mux_titulo.get(), "plantilla": self.plantilla.get(),
-                           "mantener_original": self.mantener_original.get(), "solo_video": self.solo_video.get()},
+                           "mantener_original": self.mantener_original.get(), "solo_video": self.solo_video.get(),
+                           "imagen_parcial": self.imagen_parcial.get()},
                           f, ensure_ascii=False, indent=1)
         except OSError:
             pass
@@ -3070,7 +3079,8 @@ class App:
                   (self.mux_idioma.get().strip() or "es-ES") if self.forzados.get() else None,
                   self.decodificar.get(), self.otras_pistas.get(), self.formato.get(), self.estirar_variable.get(),
                   self.limpiar.get(), self.canales.get(), self.kbps.get(), self.forzados_vo.get(),
-                  self.cortes_whisper.get(), self.mantener_original.get(), self.solo_video.get()),
+                  self.cortes_whisper.get(), self.mantener_original.get(), self.solo_video.get(),
+                  self.imagen_parcial.get()),
             daemon=True,
         )
         self.respuesta_tanda = None
@@ -3234,8 +3244,10 @@ class App:
 
     def _tanda(self, trabajos, carpeta, idioma, sobrescribir, mux=None, rellenar=True, forzados=None, deco="cpu",
                otras_pistas=True, formato="flac", estirar=False, limpiar=False, canales="igual", kbps="",
-               forzados_vo=False, cortes_whisper=False, mantener_original=False, solo_video=False):
+               forzados_vo=False, cortes_whisper=False, mantener_original=False, solo_video=False,
+               imagen_parcial=False):
         """mux: (idioma, título) para meter el audio en el vídeo original, o None.
+        imagen_parcial: con guía, la imagen solo se lee donde hace falta (--imagen-parcial).
         mantener_original: el vídeo original no se toca; el doblaje va a su reloj (--mantener-original).
         solo_video: al muxear, se verifica el MKV y se borran los auxiliares (--solo-video).
         rellenar: lo que le falte al doblaje se rellena con el audio original.
@@ -3357,6 +3369,8 @@ class App:
                         cmd += ["--limpiar"]
                     if cortes_whisper:
                         cmd += ["--cortes-whisper"]
+                    if imagen_parcial:
+                        cmd += ["--imagen-parcial"]
                     if j.correcciones:
                         cmd += ["--correcciones", j.correcciones]
                 if forzados:                # el idioma del OCR es el de la pista muxeada

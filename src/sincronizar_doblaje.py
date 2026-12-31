@@ -88,7 +88,7 @@ butter, fftconvolve, resample_poly, sosfilt, sosfiltfilt = (
     _de_scipy("scipy.signal", n) for n in ("butter", "fftconvolve", "resample_poly", "sosfilt", "sosfiltfilt"))
 sp_fft = _ModuloScipy("scipy.fft")
 
-VERSION = '1.4.35'
+VERSION = '1.4.36'
 
 
 def _version_programa():
@@ -3146,14 +3146,20 @@ def cortes_y_quemados(path, idx, miniaturas, lectura=None, p=print):
     return np.array(RE_FOTOGRAMA.findall(texto), float)
 
 
-def cortes_video(path, idx, t0, deco="cpu", p=print, desde=None, hasta=None, miniaturas=None, lectura=None):
+def cortes_video(path, idx, t0, deco="cpu", p=print, desde=None, hasta=None, miniaturas=None, lectura=None,
+                 trozos=None):
     """Cambios de plano: señal a VR Hz, tiempos e intensidades, en el tiempo de la pista de audio
     (t0 = inicio de esa pista en el contenedor). ffmpeg da la diferencia media entre fotogramas.
     deco: con qué se decodifica (clave de DECODIFICADORES); si la GPU falla, se usa la CPU.
     desde/hasta (s del contenedor): solo ese trozo del vídeo (los tiempos siguen siendo los del archivo).
     miniaturas: archivo donde guardar también, de paso, cada fotograma en gris de 64x48 (lo que ve el detector) y, en
     miniaturas + ".t.npy", sus tiempos (los de la pista de audio): para comparar el contenido (contenido_deriva).
-    lectura: la LecturaPrevia que lo lee en segundo plano (ffmpeg con prioridad baja y cancelable), o None."""
+    lectura: la LecturaPrevia que lo lee en segundo plano (ffmpeg con prioridad baja y cancelable), o None.
+    trozos: [(desde, hasta)] en s de la pista de audio: solo esos trozos (--imagen-parcial; fotogramas_en_trozos),
+    normalizados todos juntos, como si fueran uno."""
+    if trozos is not None:
+        return _normalizar_cortes(fotogramas_en_trozos(path, idx, deco, p, [(a + t0, b + t0) for a, b in trozos],
+                                                       lectura, miniaturas, t0), t0)
     fin = SIN_COLOR + "scale=64:48:flags=area,format=gray,scdet=threshold=100,metadata=mode=print:file=-"
     trozo = desde is not None
     esperados = fotogramas_esperados(path, idx) if deco not in (None, "cpu") and not trozo else None
@@ -3198,12 +3204,69 @@ def cortes_video(path, idx, t0, deco="cpu", p=print, desde=None, hasta=None, min
         raise RuntimeError(f"no se ha podido leer el vídeo de {os.path.basename(path)}")
     if miniaturas:              # un fotograma de miniatura por línea del detector, en el mismo orden
         np.save(miniaturas + ".t.npy", fr[:, 0] - t0)
+    return _normalizar_cortes(fr, t0)
+
+
+def _normalizar_cortes(fr, t0):
+    """De las líneas del detector [[tiempo del contenedor, diferencia]] a (señal, tiempos, intensidades) de cortes_video:
+    los picos sobre el movimiento normal, a la escala de su percentil 99,5."""
     fr = fr[np.argsort(fr[:, 0], kind="stable")]
     t, d = fr[:, 0] - t0, fr[:, 1]
     s = np.maximum(d - median_filter(d, 9), 0)          # picos sobre el movimiento normal
     s = np.minimum(s / (np.percentile(s, 99.5) + 1e-9), 3.0)
     t, s = t[t >= 0], s[t >= 0]
     return senal_cortes(t, s), t, s
+
+
+def fotogramas_en_trozos(path, idx, deco, p, trozos, lectura=None, miniaturas=None, t0=0.0):
+    """(1.4.36, --imagen-parcial) Las líneas del detector de cortes_video de varios trozos del vídeo (desde, hasta en s
+    del contenedor), cada uno con su -ss, juntas: [[tiempo, diferencia]]. En cada trozo, si la GPU falla, la CPU.
+    miniaturas: como en cortes_video, las de todos los trozos seguidas en ese archivo (y sus tiempos, los de la pista
+    de audio: t0 es su inicio en el contenedor), en el mismo orden que las líneas."""
+    fin = SIN_COLOR + "scale=64:48:flags=area,format=gray,scdet=threshold=100,metadata=mode=print:file=-"
+    t_ini, partes, total = time.time(), [], 0.0
+    trozo_mini = miniaturas + ".trozo" if miniaturas else None
+    if miniaturas:
+        open(miniaturas, "wb").close()
+    for a, b in trozos:
+        a = max(0.0, a)
+        if b - a < 1.0:
+            continue
+        total += b - a
+        rango = ["-ss", f"{a:.3f}", "-t", f"{b - a:.3f}"]
+        fr = np.zeros((0, 2))
+        for nombre, entrada, inicio in intentos_decodificar(deco, 256, 192):
+            if miniaturas:          # (la misma decodificación, partida en dos: el detector y las miniaturas)
+                grafo = (f"[0:{idx}]{inicio}{SIN_COLOR}scale=64:48:flags=area,format=gray,split=2[a][b];"
+                         f"[a]scdet=threshold=100,metadata=mode=print:file=-[c]")
+                salidas = ["-filter_complex", grafo, "-map", "[c]", "-fps_mode", "passthrough", "-f", "null", "-",
+                           "-map", "[b]", "-fps_mode", "passthrough", "-f", "rawvideo", "-y", trozo_mini]
+            else:
+                salidas = ["-map", f"0:{idx}", "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-vf", inicio + fin,
+                           "-f", "null", "-"]
+            r = ffmpeg_de_lectura(["ffmpeg", "-hide_banner", "-v", "error", "-nostats"] + entrada + rango
+                                  + ["-copyts", "-i", path] + salidas, lectura)
+            fr = np.array(RE_FOTOGRAMA.findall(r.stdout), float).reshape(-1, 2)
+            # (al menos 15 fotogramas por segundo: si la GPU da menos, se ha saltado alguno)
+            if nombre == "CPU" or (r.returncode == 0 and len(fr) >= 15 * (b - a)):
+                break
+        if len(fr):
+            if miniaturas:          # (una miniatura por línea del detector: las que sobren o falten, fuera)
+                n = min(len(fr), os.path.getsize(trozo_mini) // (48 * 64)) if os.path.exists(trozo_mini) else 0
+                fr = fr[:n]
+                with open(trozo_mini, "rb") as f_in, open(miniaturas, "ab") as f_out:
+                    f_out.write(f_in.read(n * 48 * 64))
+            partes.append(fr)
+    if trozo_mini:
+        borrar_si_existe(trozo_mini)
+    fr = np.concatenate(partes) if partes else np.zeros((0, 2))
+    if miniaturas:
+        np.save(miniaturas + ".t.npy", fr[:, 0] - t0)
+    p(f"  {os.path.basename(path)}: {len(partes)} trozo(s), {duracion(total)} de vídeo, leídos en "
+      f"{time.time() - t_ini:.0f} s")
+    if len(fr) < 20:
+        raise RuntimeError(f"no se ha podido leer el vídeo de {os.path.basename(path)}")
+    return fr
 
 
 def senal_cortes(t, s):
@@ -3652,18 +3715,22 @@ def texto_tiempo(total):
             + (f"; el resto: {duracion(resto)}" if resto >= 1 else "") + ")")
 
 
-def cortes_de_ambos(es_path, en_path, st_es, st_en, deco="cpu", p=print, miniaturas=(None, None), lectura=None):
+def cortes_de_ambos(es_path, en_path, st_es, st_en, deco="cpu", p=print, miniaturas=(None, None), lectura=None,
+                    trozos=None):
     """cortes_video() del doblaje y del original, los dos a la vez (dos ffmpeg en paralelo). miniaturas: dónde
     guardar las de cada uno (cortes_video), o None. Dice cuánto ha tardado: con un original 1080p es lo más lento.
     Si ya se están leyendo en segundo plano (LecturaPrevia, mientras se mide el audio), recoge esa lectura.
-    lectura: la LecturaPrevia que llama aquí para leerlos ella, o None."""
+    lectura: la LecturaPrevia que llama aquí para leerlos ella, o None.
+    trozos: (los del doblaje, los del original), en s de su pista de audio: solo esos (--imagen-parcial), o None."""
     previa = _LECTURA_PREVIA[0]
-    if lectura is None and previa is not None and previa.clave == clave_lectura(es_path, en_path, st_es, st_en, deco):
+    if trozos is None and lectura is None and previa is not None and \
+            previa.clave == clave_lectura(es_path, en_path, st_es, st_en, deco):
         return previa.recoger(miniaturas, p)
     t0 = time.time()
     r = en_paralelo(lambda x: cortes_video(x[0], pista_video(x[0]), float(x[1].get("start_time") or 0), deco, p,
-                                           miniaturas=x[2], lectura=lectura),
-                    [(es_path, st_es, miniaturas[0]), (en_path, st_en, miniaturas[1])])
+                                           miniaturas=x[2], lectura=lectura, trozos=x[3]),
+                    [(es_path, st_es, miniaturas[0], trozos[0] if trozos else None),
+                     (en_path, st_en, miniaturas[1], trozos[1] if trozos else None)])
     if lectura is None:
         CRONO["imagen"] = CRONO.get("imagen", 0.0) + time.time() - t0
         p(f"Cambios de plano leídos en {duracion(time.time() - t0)}")
@@ -8332,6 +8399,75 @@ MIN_SALTO_VIDEO = 0.10       # s: una diferencia menor (2-3 fotogramas) no se to
 MIN_CORTES_TRAMO_VIDEO = 10  # cambios de plano que tienen que encajar para cambiar el desfase de un trozo
 
 
+# (1.4.36, --imagen-parcial; El increíble Hulk 2x01: la RAW en HEVC de 10 bits, que muchas gráficas no descodifican,
+# tardó 24 de los 40 min en leerse entera por un solo hueco del audio, con la guía encajando en el 96 %; el 2x02, 11 de
+# 17 min para confirmar 16 trozos del contraste) con guía, la imagen solo se lee donde hace falta: los huecos del audio
+# con un margen a cada lado (completar_con_video calibra el salto con los tramos de al lado) y lo que el contraste mide
+# con pocas ventanas, con un poco de los trozos firmes vecinos para calibrar la imagen frente a su sonido
+# (arbitrar_con_imagen). El resto del episodio no se repasa con la imagen (escenas en otro orden, repeticiones...):
+# como cuando la guía encaja en todo. Por eso es una opción, sin marcar de serie. Medido con ella: el 2x01, 19 min en
+# vez de 39 con el montaje idéntico; el 2x02, 12,5 en vez de 17, con las mismas decisiones y la calibración de la
+# imagen 4 ms distinta (una muestra de los trozos firmes en vez de todos)
+IMAGEN_PARCIAL_MARGEN = 60.0     # s de imagen a cada lado de un hueco del audio
+IMAGEN_PARCIAL_CALIBRAR = 90.0   # s de cada trozo firme junto a uno débil que se leen para calibrar la imagen
+IMAGEN_PARCIAL_HOLGURA = 5.0     # s de más en el original, por lo que aún pueda moverse lo medido
+
+
+def juntar_trozos(trozos, dur):
+    """[(desde, hasta)] recortados a [0, dur], en orden y con los que se solapan o están a menos de 1 s, unidos."""
+    out = []
+    for a, b in sorted((max(0.0, float(a)), min(float(dur), float(b))) for a, b in trozos):
+        if b - a <= 0:
+            continue
+        if out and a <= out[-1][1] + 1.0:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [(a, b) for a, b in out]
+
+
+def trozos_del_original(trozos, desfases, vel, dur_en, extra=0.0):
+    """Lo que corresponde en el original (s de su pista) a los trozos del doblaje: desfases(a, b) = (el menor y el
+    mayor) de lo que va el original respecto al doblaje en ese trozo (sus tramos); los cambios de plano del original se
+    usan a la velocidad del doblaje (cortes_de_los_dos los divide por vel). Con IMAGEN_PARCIAL_HOLGURA (+ extra) s de
+    más a cada lado."""
+    out = []
+    for a, b in trozos:
+        lo, hi = desfases(a, b)
+        h = IMAGEN_PARCIAL_HOLGURA + extra
+        out.append(((a + lo) * float(vel) - h, (b + hi) * float(vel) + h))
+    return juntar_trozos(out, dur_en)
+
+
+def desfases_en(ini, fin, L):
+    """desfases(a, b) para trozos_del_original con los tramos [ini, fin] -> L (el menor y el mayor de los que tocan)."""
+    def desfases(a, b):
+        ls = [L[i] for i in range(len(L)) if ini[i] < b and fin[i] > a] or [L[0]]
+        return min(ls), max(ls)
+    return desfases
+
+
+def trozos_para_arbitrar(L, cortes, contraste, dur, vel, dur_en):
+    """(--imagen-parcial) Lo que arbitrar_con_imagen necesita leer: los trozos que el contraste ha movido con menos de
+    CONTRASTE_FIRME ventanas, enteros, y de cada trozo firme junto a uno de ellos, hasta IMAGEN_PARCIAL_CALIBRAR s (con
+    sus cambios de plano se sabe cuánto se aparta la imagen de su sonido). (doblaje, original), o None si no hay nada."""
+    partes = contraste.get("partes", [])
+    debiles = [(a, b) for a, b, d, nv, *_ in partes if nv < CONTRASTE_FIRME and abs(d) >= CONTRASTE_MIN]
+    if not debiles:
+        return None
+    firmes = [(a, b) for a, b, d, nv, *_ in partes if nv >= CONTRASTE_FIRME]
+    trozos = [(a - 2.0, b + 2.0) for a, b in debiles]
+    for a, b in debiles:
+        for fa, fb in firmes:
+            if abs(fb - a) < 1.0:
+                trozos.append((max(fa, fb - IMAGEN_PARCIAL_CALIBRAR), fb))
+            if abs(fa - b) < 1.0:
+                trozos.append((fa, min(fb, fa + IMAGEN_PARCIAL_CALIBRAR)))
+    dob = juntar_trozos(trozos, dur)
+    ini, fin = limites(cortes, L, dur)
+    return dob, trozos_del_original(dob, desfases_en(ini, fin, L), vel, dur_en, IMAGEN_BUSCA)
+
+
 def pintar_tramo(segs, x0, x1, nivel):
     """Los tramos [inicio, fin, desfase] con [x0, x1] puesto a `nivel` (lo que había ahí se recorta)."""
     out = []
@@ -8347,13 +8483,18 @@ def pintar_tramo(segs, x0, x1, nivel):
     return sorted(out, key=lambda s: s[0])
 
 
-def cortes_de_los_dos(es_path, en_path, st_es, st_en, vel, p, deco="cpu", miniaturas=(None, None)):
+def cortes_de_los_dos(es_path, en_path, st_es, st_en, vel, p, deco="cpu", miniaturas=(None, None), trozos=None):
     """Cambios de plano de los dos vídeos enteros, (tm, sm, te, se), los del original ya a la velocidad del doblaje;
     o None si no se pueden leer. Se leen una vez y sirven para los huecos del audio y para la comprobación.
-    miniaturas: dónde guardar de paso las de cada vídeo (cortes_video), para comparar su contenido."""
-    p("Leyendo los cambios de plano de los dos vídeos para medir también con la imagen...")
+    miniaturas: dónde guardar de paso las de cada vídeo (cortes_video), para comparar su contenido.
+    trozos: (los del doblaje, los del original) en s de su pista de audio: solo esos (--imagen-parcial)."""
+    if trozos is None:
+        p("Leyendo los cambios de plano de los dos vídeos para medir también con la imagen...")
+    else:
+        p(f"Leyendo los cambios de plano solo donde hace falta: {len(trozos[0])} trozo(s) del doblaje "
+          f"({duracion(sum(b - a for a, b in trozos[0]))}) y lo que les corresponde del original...")
     try:
-        (_, tm, sm), (_, te, se) = cortes_de_ambos(es_path, en_path, st_es, st_en, deco, p, miniaturas)
+        (_, tm, sm), (_, te, se) = cortes_de_ambos(es_path, en_path, st_es, st_en, deco, p, miniaturas, trozos=trozos)
     except Exception as e:
         p(f"Medida con la imagen: no se han podido leer los vídeos ({e}); se mide solo con el audio")
         return None
@@ -12582,8 +12723,10 @@ def convertir_sin_cortes(sin_cortes, formato, st, p=print):
 def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None, pista_original=None,
                 medir="auto", rellenar_original=True, forzados=False, forz_idioma="es-ES", decodificar="cpu",
                 otras_pistas=True, formato="flac", sin_cortes="intacto", estirar_variable=False, correcciones=(),
-                limpiar=False, canales="igual", kbps=None, forzados_vo=None, cortes_whisper=False):
+                limpiar=False, canales="igual", kbps=None, forzados_vo=None, cortes_whisper=False,
+                imagen_parcial=False):
     """medir: "audio", "video" (cambios de plano) o "auto" (audio y, si no coincide, vídeo).
+    imagen_parcial: con guía, la imagen solo se lee donde hace falta (IMAGEN_PARCIAL_MARGEN, trozos_para_arbitrar).
     pista_original: 1, 2...; None = la versión original según los idiomas (elegir_original).
     rellenar_original: lo que le falte al doblaje (1 s o más) se rellena con el audio original.
     forz_idioma: el idioma del muxeado: el de los forzados y el de la pista que se sincroniza si hay varias dobladas.
@@ -12863,10 +13006,45 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         # puede corregir al audio, que es más preciso (redondea al fotograma); leer los dos vídeos era más de la mitad
         # del tiempo (La pelu del señor Pan 3x02: 1 min 5 s de 2 min 20 s). Elegido por el usuario, 27-10-2026
         cubierto = float((pts[:, 2] > 0.4).mean()) if len(pts) else 0.0
-        if cubierto >= GUIA_SIN_IMAGEN and not huecos_audio(pts, dur_es):
+        huecos_g = huecos_audio(pts, dur_es)
+        if cubierto >= GUIA_SIN_IMAGEN and not huecos_g:
             p(f"Comprobación con la imagen: no hace falta (la guía encaja en el {cubierto:.0%} del episodio, sin "
               f"trozos de {MIN_HUECO_AUDIO:.0f} s sin coincidencias); no se leen los vídeos")
             doble, imagen_saltada = False, True
+        elif imagen_parcial and cubierto >= GUIA_SIN_IMAGEN:
+            # (--imagen-parcial) la imagen solo mide los huecos de la guía, con margen; el resto no se repasa con ella
+            doble, imagen_saltada = False, True
+            vel_p = vel or Fraction(1)
+            segs = [sg[:2] + [Li] for sg, Li in zip(segs, L)]
+            dob_p = juntar_trozos([(a - IMAGEN_PARCIAL_MARGEN, b + IMAGEN_PARCIAL_MARGEN) for a, b in huecos_g],
+                                  dur_es)
+            p(f"Imagen solo donde hace falta: la guía encaja en el {cubierto:.0%} del episodio; se leen sus "
+              f"{len(huecos_g)} trozo(s) sin coincidencias con {IMAGEN_PARCIAL_MARGEN:.0f} s a cada lado, sin repasar "
+              "el resto con la imagen")
+            ori_p = trozos_del_original(dob_p, desfases_en([sg[0] for sg in segs], [sg[1] for sg in segs], L), vel_p,
+                                        en_len * float(vel_p), max(b - a for a, b in huecos_g))
+            tmp_mini = tempfile.mkdtemp(prefix="miniaturas_")
+            try:
+                mini = (os.path.join(tmp_mini, "doblaje.gris"), os.path.join(tmp_mini, "original.gris"))
+                cv_p = cortes_de_los_dos(es_path, en_path, st_es, st_en, vel_p, p, decodificar, mini,
+                                         trozos=(dob_p, ori_p))
+                if cv_p is not None:
+                    segs, entre_video = completar_con_video(segs, k, pts, dur_es, p, cv_p)
+                    md, mo = leer_miniaturas(mini[0]), leer_miniaturas(mini[1])
+                    if md and mo and entre_video:
+                        # los saltos de los huecos en su punto, plano a plano y fotograma a fotograma, como con la
+                        # imagen entera (salto_plano_a_plano); antes, si el doblaje es un recorte del original, con los
+                        # fotogramas de los trozos leídos (la calibración, la de los saltos)
+                        imagen = (md, (mo[0] / float(vel_p), mo[1]))
+                        c_p = float(np.median([v[3] for v in entre_video.values() if len(v) > 3] or [0.0]))
+                        poner_recorte(imagen, [[max(a, sg[0]), min(b, sg[1]), sg[2] - c_p] for a, b in dob_p
+                                               for sg in segs if min(b, sg[1]) - max(a, sg[0]) > 3.0], k, p)
+                        segs, entre_video = salto_plano_a_plano(segs, entre_video, k, cv_p, imagen, dur_es, p)
+                    md = mo = imagen = None         # (sueltan los archivos para poder borrarlos)
+                    L = [sg[2] for sg in segs]
+            finally:
+                borrar_temporal(tmp_mini)
+            cv_p = None
     if doble:
         # doble medida: también con la imagen. Mide los trozos donde el audio no encuentra nada y comprueba el resto,
         # con los cambios de plano y con el contenido de la imagen (revisar_con_imagen, como al medir con la imagen:
@@ -13089,7 +13267,10 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
                 cv_a = (tm_a, sm_a, te_a * float(vel_a) / float(vel), se_a)
             else:
                 p("Contraste con la imagen: lo corregido con pocas ventanas se comprueba con la imagen del doblaje")
-                cv_a = cortes_de_los_dos(es_path, en_path, st_es, st_en, vel, p, decodificar)
+                # (--imagen-parcial: solo esos trozos y un poco de los firmes de al lado; trozos_para_arbitrar)
+                trozos_a = (trozos_para_arbitrar(L, cortes, contraste, dur_es, vel, en_len * float(vel))
+                            if imagen_parcial else None)
+                cv_a = cortes_de_los_dos(es_path, en_path, st_es, st_en, vel, p, decodificar, trozos=trozos_a)
             if cv_a is not None:
                 L, cortes, fijos_img, av_img = arbitrar_con_imagen(L, cortes, contraste, dur_es, cv_a, p)
                 avisos_contraste += av_img
@@ -14570,6 +14751,10 @@ def main():
     ap.add_argument("--estirar-variable", action="store_true",
                     help="si la velocidad del doblaje varía (VHS), estirar el castellano siguiendo la del original en "
                          "vez de cortarlo (solo los saltos de verdad se cortan; el original no se toca)")
+    ap.add_argument("--imagen-parcial", action="store_true",
+                    help="con guía, leer la imagen solo donde hace falta (los trozos sin coincidencias del audio y lo "
+                         "que el contraste mide con pocas ventanas), no los dos vídeos enteros: mucho más rápido con un "
+                         "vídeo pesado, pero sin repasar el resto del episodio con la imagen")
     ap.add_argument("--limpiar", action="store_true",
                     help="quita el ruido de la cinta de la pista doblada (VHS: continua, cortes de la captura, "
                          "chasquidos, zumbido y siseo) antes de montarla; tarda unos minutos")
@@ -14806,7 +14991,8 @@ def main():
                                  args.medir, not args.sin_relleno_original, args.forzados, args.mux_idioma,
                                  args.decodificar, not args.solo_pista_principal, args.formato, args.sin_cortes,
                                  args.estirar_variable, correcciones, limpiar=args.limpiar, canales=args.canales,
-                                 kbps=args.kbps, forzados_vo=args.forzados_vo, cortes_whisper=args.cortes_whisper)
+                                 kbps=args.kbps, forzados_vo=args.forzados_vo, cortes_whisper=args.cortes_whisper,
+                                 imagen_parcial=args.imagen_parcial)
             escritos.add(os.path.splitext(salida)[0] + "_informe.txt")
             hecho_mux = mux(es_path, en_path, salida)
             if args.muxear is None:         # (sin muxear, la lista de saltos con el audio sincronizado)

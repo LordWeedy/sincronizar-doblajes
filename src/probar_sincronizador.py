@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.35'
+VERSION = '1.4.36'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -382,6 +382,31 @@ def casos(c, tmp):
                "-map", "0:a:0", "-c:v", "copy", "-c:a:0", "flac", "-c:a:1", "copy", "-metadata:s:a:0", "language=spa",
                "-metadata:s:a:1", "language=eng", "-shortest", t("guia.mkv"))
         return t("guia.mkv"), t("guia_raw.mkv")
+
+    def guia_con_hueco(parcial=False):
+        # (1.4.36, --imagen-parcial) la guía (el audio de la RAW) encaja en el 96 % del episodio, pero 22 s suyos (5:19-5:41
+        # del doblaje) son ruido y al doblaje le faltan ahí 4 s de la RAW (5:30-5:34): ese trozo se mide con la imagen.
+        # La RAW es la base seguida de otro vídeo (8:47: con la base repetida, el desfase inicial podría encajar en la
+        # copia equivocada). Con --imagen-parcial solo se leen ese trozo y su margen, y el salto sale donde con los
+        # vídeos enteros
+        raw, dob = t("guia_hueco_raw.mkv"), t("guia_hueco.mkv")
+        if not os.path.exists(dob):
+            ffmpeg("-i", base, "-i", os.path.join(c, OTRO_DIALOGO), "-filter_complex",
+                   "[0:v]scale=640:480,setsar=1,fps=25[v0];[1:v]scale=640:480,setsar=1,fps=25[v1];"
+                   f"[0:a]aformat=sample_rates={sr}:channel_layouts=stereo[a0];"
+                   f"[1:a]aformat=sample_rates={sr}:channel_layouts=stereo[a1];"
+                   "[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]", "-map", "[v]", "-map", "[a]", "-c:v", "libx264",
+                   "-preset", "ultrafast", "-crf", "23", "-c:a", "flac", "-metadata:s:a:0", "language=eng", raw)
+            ffmpeg("-i", raw, "-f", "lavfi", "-i", f"anoisesrc=d=600:c=pink:r={sr}:a=0.1", "-f", "lavfi", "-i",
+                   f"anoisesrc=d=22:c=white:r={sr}:a=0.3:s=5", "-filter_complex",
+                   "[0:v]trim=0:330,setpts=PTS-STARTPTS[v1];[0:v]trim=334,setpts=PTS-STARTPTS[v2];"
+                   "[v1][v2]concat=n=2:v=1:a=0[v];[0:a]atrim=0:319,asetpts=N/SR/TB[g1];"
+                   "[2:a]aformat=channel_layouts=stereo,asetpts=N/SR/TB[g2];[0:a]atrim=345,asetpts=N/SR/TB[g3];"
+                   "[g1][g2][g3]concat=n=3:v=0:a=1[g];[1:a]aformat=channel_layouts=stereo[cas]",
+                   "-map", "[v]", "-map", "[cas]", "-map", "[g]", "-c:v", "libx264", "-preset", "ultrafast", "-crf",
+                   "23", "-c:a", "flac", "-metadata:s:a:0", "language=spa", "-metadata:s:a:1", "language=eng",
+                   "-shortest", dob)
+        return (dob, raw, ["--imagen-parcial"]) if parcial else (dob, raw)
 
     def guia_sin_idioma():
         # La pelu del señor Pan 3x14: la guía (el audio de la RAW, con el tono corregido) sin idioma y un castellano;
@@ -852,6 +877,14 @@ def casos(c, tmp):
         ("guia_sin_imagen", "con una guía que encaja en todo el episodio no se leen los vídeos", guia_sin_imagen,
          [sin_error, contiene("guía: pista 2"), contiene("Comprobación con la imagen: no hace falta"),
           no_contiene("Leyendo los cambios de plano"), inicio(0, 5), cortes(0), no_contiene("NO va a la par")]),
+        ("guia_con_hueco", "con la guía encajando en casi todo y 22 s sin coincidencias (al doblaje le faltan ahí 4 s), "
+                           "ese trozo se mide con la imagen de los vídeos enteros", guia_con_hueco,
+         [sin_error, contiene("guía: pista 2"), contiene("Leyendo los cambios de plano de los dos vídeos"),
+          contiene("plano a plano con la imagen"), un_corte(4000, 60, 329.85, 330.15)]),
+        ("guia_con_hueco_parcial", "lo mismo con --imagen-parcial: solo se lee ese trozo (con su margen) y el salto sale "
+                                   "igual, plano a plano", lambda: guia_con_hueco(parcial=True),
+         [sin_error, contiene("Imagen solo donde hace falta"), no_contiene("Leyendo los cambios de plano de los dos"),
+          contiene("plano a plano con la imagen"), un_corte(4000, 60, 329.85, 330.15)]),
         ("guia_sin_idioma", "la guía sin idioma (y con el tono corregido) se reconoce por cómo suena", guia_sin_idioma,
          [sin_error, contiene("guía: pista 2"), no_contiene("Señal de análisis: vídeo"), inicio(0, 25), cortes(0),
           no_contiene("NO va a la par")]),
@@ -1337,6 +1370,83 @@ root.destroy()
         fallos.append(f"revienta ({type(e).__name__}: {e})")
     out.append(("rueda_encadenada", "encima de una lista con su barra, la rueda la desplaza mientras pueda y luego "
                 "sigue con la página", fallos))
+    return out
+
+
+def imagen_parcial_sueltas():
+    """(1.4.36, --imagen-parcial; El increíble Hulk 2x01: la RAW en HEVC de 10 bits tardó 24 de los 40 min en leerse
+    entera por un hueco de la guía) [(nombre, qué, fallos)]: leer solo unos trozos de un vídeo da en ellos los mismos
+    cambios de plano (y las mismas miniaturas) que leerlo entero; los trozos se juntan bien; y lo que se lee para
+    confirmar el contraste son sus trozos débiles y un poco de los firmes de al lado."""
+    sys.path.insert(0, AQUI)
+    import numpy as np
+    import sincronizar_doblaje as sd
+    out, fallos = [], []
+    try:
+        with tempfile.TemporaryDirectory(prefix="imagen_parcial_") as d:
+            v = os.path.join(d, "cortes.mkv")
+            # 60 s a 25 fps: un plano de otro color cada 3,7 s, con ruido para que haya algo de movimiento
+            bordes = [0.0] + [round(x, 1) for x in np.arange(3.7, 60, 3.7)] + [60.0]
+            colores = ["red", "blue", "green", "yellow", "white", "purple", "orange", "cyan", "gray", "pink", "brown",
+                       "navy", "olive", "teal", "maroon", "lime", "silver"]
+            grafo = "".join(f"color=c={colores[i % len(colores)]}:s=320x240:r=25:d={b - a:.3f}[c{i}];"
+                            for i, (a, b) in enumerate(zip(bordes, bordes[1:])))
+            grafo += "".join(f"[c{i}]" for i in range(len(bordes) - 1)) + \
+                f"concat=n={len(bordes) - 1}:v=1:a=0,noise=alls=20:allf=t[v]"
+            subprocess.run(["ffmpeg", "-v", "error", "-filter_complex", grafo, "-map", "[v]", "-c:v", "mpeg4", "-q:v",
+                            "4", "-g", "50", "-y", v], check=True, capture_output=True)
+            idx = sd.pista_video(v)
+            m_e, m_p = os.path.join(d, "entero.gris"), os.path.join(d, "trozos.gris")
+            _, t_e, s_e = sd.cortes_video(v, idx, 0.0, "cpu", lambda *a: None, miniaturas=m_e)
+            _, t_p, s_p = sd.cortes_video(v, idx, 0.0, "cpu", lambda *a: None, miniaturas=m_p,
+                                          trozos=[(10.0, 25.0), (40.0, 55.0)])
+            dentro = lambda t: [round(float(x), 3) for x in t if 10.2 < x < 24.8 or 40.2 < x < 54.8]
+            if not dentro(t_e[s_e > 0.5]) or dentro(t_e[s_e > 0.5]) != dentro(t_p[s_p > 0.5]):
+                fallos.append(f"cambios de plano en los trozos: enteros {dentro(t_e[s_e > 0.5])}, "
+                              f"por trozos {dentro(t_p[s_p > 0.5])}")
+            if not len(t_p) or t_p.min() < 9.5 or t_p.max() > 55.5:
+                fallos.append("lee fuera de los trozos")
+            me, mp = sd.leer_miniaturas(m_e), sd.leer_miniaturas(m_p)
+            if me is None or mp is None:
+                fallos.append("sin miniaturas de los trozos")
+            else:
+                (te_, xe), (tp_, xp) = me, mp
+                i_e = {round(float(x), 3): k for k, x in enumerate(te_)}
+                comunes = [(i_e[round(float(x), 3)], k) for k, x in enumerate(tp_) if round(float(x), 3) in i_e]
+                if len(comunes) < 0.95 * len(tp_) or any(not np.array_equal(xe[a], xp[b]) for a, b in comunes[::25]):
+                    fallos.append(f"las miniaturas de los trozos no son las del vídeo entero ({len(comunes)} de "
+                                  f"{len(tp_)} en el mismo instante)")
+            me = mp = xe = xp = None            # (sueltan los archivos para poder borrar la carpeta)
+            import gc
+            gc.collect()
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    jt = sd.juntar_trozos([(50, 70), (-5, 10), (9.5, 20), (100, 90)], 60)
+    if jt != [(0.0, 20.0), (50.0, 60.0)]:
+        fallos.append(f"juntar_trozos da {jt}")
+    out.append(("imagen_parcial_trozos", "leer solo unos trozos del vídeo da en ellos los mismos cambios de plano y "
+                "miniaturas que leerlo entero", fallos))
+    # lo que se lee para confirmar el contraste: los trozos débiles enteros (con 2 s) y hasta 90 s de los firmes de al lado
+    fallos = []
+    partes = [(0.0, 300.0, 0.02, 20, ""), (300.0, 360.0, 0.2, 3, ""), (360.0, 700.0, 0.03, 30, ""),
+              (700.0, 710.0, 0.0, 2, "")]
+    cortes_a = [dict(c=300.0), dict(c=360.0), dict(c=700.0)]
+    L = [1.0, 1.2, 1.3, 1.4]
+    try:
+        r = sd.trozos_para_arbitrar(L, cortes_a, dict(partes=partes), 800.0, 1.0, 900.0)
+        dob, ori = r if r else (None, None)
+        if dob != [(210.0, 450.0)]:
+            fallos.append(f"del doblaje lee {dob}, se esperaba [(210, 450)]")
+        h = sd.IMAGEN_PARCIAL_HOLGURA + sd.IMAGEN_BUSCA
+        if not ori or abs(ori[0][0] - (211.0 - h)) > 1e-6 or abs(ori[0][1] - (451.3 + h)) > 1e-6:
+            fallos.append(f"del original lee {ori}")
+        if sd.trozos_para_arbitrar(L, cortes_a, dict(partes=[p_ for p_ in partes if p_[3] >= 8]), 800.0, 1.0,
+                                   900.0) is not None:
+            fallos.append("sin trozos débiles, lee algo")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("imagen_parcial_contraste", "para confirmar el contraste se leen sus trozos débiles y hasta 90 s de los "
+                "firmes de al lado, y del original lo que les corresponde", fallos))
     return out
 
 
@@ -2827,6 +2937,7 @@ def pruebas_sueltas(carpeta=CARPETA):
         fallos.append(f"revienta ({type(e).__name__}: {e})")
     out.append(("parejas", "la ventana empareja por episodio, o a mano, sin perder archivos", fallos))
     out += dependencias_descarga()
+    out += imagen_parcial_sueltas()
     # (1.4.29; Sissi 3, DVD-Rip con el castellano frente a un Blu-ray de otro montaje: el desfase subía y bajaba plano a
     # plano, salieron 21 min con el audio original y 74 trozos de castellano quitados, y nada lo decía claro) otro_montaje
     # con mapas fabricados: los del mismo montaje (cortes hacia un lado, saltos de la velocidad variable, metraje de más y
