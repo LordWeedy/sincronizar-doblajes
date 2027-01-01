@@ -91,6 +91,9 @@ explica qué hace.)
      ..._[es-ES]_SYNC_informe.txt (su primera línea dice con qué versión del programa se hizo y
        cuándo; si luego se le añade algo, por ejemplo al muxear más tarde, va con la suya. Si
        mandas un informe para consultar algo, se sabe así si ya estaba arreglado)
+       Desde la 1.4.39 queda además una copia de cada informe en la carpeta "Informes" del programa,
+       con la fecha y la hora en el nombre, también de los montajes que fallan o se cancelan. No se
+       envía a ningún sitio; se puede borrar cuando se quiera.
    Y, con la opción "Muxear en la RAW" (marcada de serie), un .mkv nuevo con el
    nombre del original, junto a él: el doblaje va como primera pista de audio y
    predeterminada, con idioma es-ES y título "Castellano" (se pueden cambiar). El archivo
@@ -168,6 +171,10 @@ No hace falta saber qué pistas trae cada archivo: el programa lo averigua solo.
 - La versión original sirve de guía aunque se parezca poco al original (otro máster, en MP3: 0,37-0,74
   en esos Hulk) si se parece al menos 0,3 y 0,2 más que la pista doblada. Antes pedía 0,5 y algunos
   episodios se medían con la imagen, con más cortes y avisos.
+  Desde la 1.4.39, si los diálogos son los del original pero la onda no se parece, se busca por qué:
+  la onda al revés (polaridad invertida; se oye igual), un solo canal bueno, un zumbido... y se mide
+  con ella ya enderezada ("Guía (pista 2): los mismos diálogos que el original..."). Si no es nada de
+  eso (una cinta cuya velocidad baila), se mide con su envolvente. El audio que se guarda no cambia.
 - Las etiquetas no se dan por buenas sin más: si la pista marcada como castellano tiene los
   mismos diálogos que el original, es la versión original mal etiquetada. Entonces las pistas se
   eligen por el audio y el informe lo avisa.
@@ -548,6 +555,20 @@ Desde la 1.4.38:
   más se corrigen solos ("Repaso del castellano montado: ..."), si al volver a medir quedan bien.
 - Si al leer el vídeo con la gráfica ffmpeg se queda 2 minutos sin avanzar, se cierra y se sigue con la
   CPU (antes el programa se quedaba esperando sin fin).
+Desde la 1.4.39:
+- Un trozo del castellano que está varios segundos fuera de su sitio dentro del propio archivo (por un
+  silencio metido, por ejemplo) se busca en todo el original, no solo a 3 s. Si varias ventanas seguidas
+  encajan en otro sitio a menos de 30 s, y ahí mucho mejor que donde está, se lleva allí ("Trozo de otro
+  sitio: ...") y se avisa para escucharlo.
+- La comprobación de todo el castellano montado mira tres señales (los golpes, los graves y la voz). Si
+  las tres dicen lo mismo, le bastan dos o tres ventanas para corregir un trecho corto. El informe dice
+  también qué minutos no se han podido comprobar.
+- Menos cortes: los trozos seguidos a los que les vale el mismo desfase van juntos, sin cortar entre
+  ellos, si ninguno queda a más de 45 ms de su sitio (30 si dura minuto y medio o más). Si al juntarlos
+  algo se sale de su sitio, se quedan como estaban ("Menos cortes: ...").
+- Varios cortes seguidos que da la versión original del archivo y el castellano no (una cabecera
+  remontada) se quitan si todo su sonido encaja con un solo desfase ("Racha de cortes: ...").
+- Un tramo que se aparta según unas pocas ventanas solo se avisa si la comprobación lo confirma.
 El aviso de que el castellano no iba a la par dice ahora lo que es: que el castellano y la versión
 original que trae el archivo no van a la par entre ellos (no que el castellano vaya mal con su
 imagen, que puede ir bien).
@@ -883,8 +904,8 @@ botón "Actualizar a la ..." para volver a abrirla:
   3. Al volver a abrirse dice "Actualizado a la versión ...". Si la versión nueva no llegara a
      arrancar bien, se vuelve sola a la anterior y lo explica (clic en el aviso). Si se apaga el
      equipo a mitad, al abrir otra vez el programa se deja como estaba.
-Nunca se tocan tus ajustes, tus resultados, la carpeta .venv ni la de ffmpeg: solo los archivos
-del programa. Lo que hace el actualizador queda en .actualizador\registro.txt. Si algo saliera
+Nunca se tocan tus ajustes, tus resultados, la carpeta Informes, la .venv ni la de ffmpeg: solo
+los archivos del programa. Lo que hace el actualizador queda en .actualizador\registro.txt. Si algo saliera
 mal, en la consola, desde esta carpeta: "python actualizador.py estado" para ver qué hay,
 "python actualizador.py deshacer" para volver a la versión anterior y "python actualizador.py
 reparar" para volver a descargar archivos dañados.

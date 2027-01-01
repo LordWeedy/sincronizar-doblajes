@@ -88,7 +88,7 @@ butter, fftconvolve, resample_poly, sosfilt, sosfiltfilt = (
     _de_scipy("scipy.signal", n) for n in ("butter", "fftconvolve", "resample_poly", "sosfilt", "sosfiltfilt"))
 sp_fft = _ModuloScipy("scipy.fft")
 
-VERSION = '1.4.38'
+VERSION = '1.4.39'
 
 
 def _version_programa():
@@ -161,6 +161,48 @@ def linea_version(que="hecho"):
     ventana = os.environ.get("SYNC_MASTER_VENTANA", "")
     otra = f" (la ventana es de la {ventana}: ciérrala y vuelve a abrirla)" if ventana and ventana != VERSION else ""
     return f"Sync Master versión {VERSION_PROGRAMA}{otra} · {que} el {time.strftime('%d-%m-%Y a las %H:%M')}"
+
+
+# Una copia de cada informe en la carpeta «Informes» del programa (pedido del usuario, 1.4.39): el que se deja junto al
+# audio se borra con él, y el de un montaje que falla no llegaba a escribirse; sin ellos no se puede comparar un episodio con
+# otro ni saber qué pasó. Con la fecha y la hora en el nombre (rehacer un episodio no pisa el de antes), línea a línea (si se
+# cancela o se cuelga, queda lo que llevaba) y solo en este equipo: no se envía a ningún sitio y el actualizador no la toca.
+# Que no se pueda escribir (carpeta protegida, disco lleno) no estropea el montaje. SYNC_MASTER_INFORMES: otra carpeta, o
+# vacía para no guardarlas (las pruebas)
+_COPIA_INFORME = [None]
+
+
+def empezar_copia_informe(es_path):
+    """Empieza la copia del informe de este doblaje; lo que se diga después se añade con anotar_copia_informe."""
+    _COPIA_INFORME[0] = None
+    carpeta = os.environ.get("SYNC_MASTER_INFORMES")
+    if carpeta == "":
+        return
+    try:
+        carpeta = carpeta or os.path.join(os.path.dirname(os.path.abspath(__file__)), "Informes")
+        os.makedirs(carpeta, exist_ok=True)
+        nombre = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", os.path.splitext(os.path.basename(es_path))[0])[:100].strip(" .")
+        base = os.path.join(carpeta, f"{time.strftime('%Y-%m-%d %H.%M.%S')} {nombre}")
+        for n in range(1, 20):
+            ruta = base + (f" ({n})" if n > 1 else "") + ".txt"
+            try:
+                open(ruta, "x", encoding="utf-8").close()
+            except FileExistsError:
+                continue
+            _COPIA_INFORME[0] = ruta
+            return
+    except OSError:
+        pass
+
+
+def anotar_copia_informe(linea):
+    if _COPIA_INFORME[0] is None:
+        return
+    try:
+        with open(_COPIA_INFORME[0], "a", encoding="utf-8") as f:
+            f.write(f"{linea}\n")
+    except OSError:
+        _COPIA_INFORME[0] = None
 
 
 AR = 8000            # frecuencia de análisis
@@ -1253,8 +1295,22 @@ def detectar_velocidad(es_path, en_path, en8, pistas, p, audios=None):
         # va con el signo al revés (la correlación sale negativa y no se ve). Se prueba la lateral invertida
         # (solo la misma velocidad y las conversiones habituales: con las dos rarezas a la vez no merece la pena el
         # barrido, que es lo lento cuando el audio no se parece nada y se acaba midiendo con la imagen)
-        v = buscar_velocidad(es_path, en_path, en8, audios, [(pares[1][0], [-m for m in pares[1][1]])], p, True)
+        # (y la mezcla invertida: un doblaje entero con la onda al revés, sin otra señal que lo diga; 1.4.39)
+        v = buscar_velocidad(es_path, en_path, en8, audios, [(e, [-m for m in ds]) for e, ds in reversed(pares)], p, True)
     v, con_envolvente = v or (Fraction(1), False)
+    # las pistas con la onda al revés, del derecho: de aquí en adelante todo lo que compara ondas las ve bien (se oyen igual;
+    # lo que se monta no se toca)
+    ref = acelerar(pares[0][0][:int(800 * AR * float(v))], v)
+    for i, m in enumerate(pares[0][1]):
+        r = onda_al_reves(m, ref)
+        if r is None:
+            continue
+        audios[i] = -audios[i]
+        p(f"Pista {i + 1} del doblaje: tiene la onda al revés (polaridad invertida; no se oye); se mide dándole la vuelta "
+          f"(parecido {r[1]:.2f} en vez de {max(r[0], 0.0):.2f})")
+        if con_envolvente and r[1] >= 0.5:
+            con_envolvente = False
+            p("Con la onda del derecho ya encaja: se mide con ella y no con la envolvente")
     return v, audios, con_envolvente
 
 
@@ -1281,9 +1337,9 @@ def base_envolvente(m1e):
 
 def buscar_velocidad(es_path, en_path, en8, audios, pares, p, invertida=False):
     """La velocidad con la que alguna señal del doblaje encaja con la del original (pares: [(original, [pistas del
-    doblaje])]) y si solo encaja con la envolvente: (vel, con_envolvente), o None. invertida: con la lateral
-    invertida (el informe lo dice y no se hace el barrido)."""
-    nota = " con la lateral invertida (canales cambiados en uno de los archivos)" if invertida else ""
+    doblaje])]) y si solo encaja con la envolvente: (vel, con_envolvente), o None. invertida: con las
+    señales invertidas (el informe lo dice y no se hace el barrido)."""
+    nota = " con la onda invertida (canales cambiados o polaridad al revés en uno de los archivos)" if invertida else ""
     tono = ("; la onda del doblaje no coincide con la del original (tono corregido u otra mezcla): se mide con la "
             "envolvente del sonido")
     env_doblaje = {}
@@ -1503,6 +1559,35 @@ def ventanas_desfase(a, b, rango):
         i = int(np.argmax(c))
         out.append(((lo + i - s) / AR, float(c[i])))
     return out
+
+
+# La onda de una pista puede ir al revés (la polaridad invertida: cada subida, una bajada): se oye exactamente igual, pero
+# su correlación con el original sale negativa, y mirando solo la positiva parecía otro sonido. El inglés de El increíble
+# Hulk 2x07 (1.4.39) daba 0,27 tal cual y 0,92 del revés: se quedaba sin guía y se medía con la imagen, 13 minutos más y
+# peor. Se mira con las mismas ventanas: lo más alto y lo más bajo de cada curva
+POLARIDAD_MIN = 0.3         # parecido medio de las ventanas que, del revés, caen en el mismo desfase...
+POLARIDAD_GANA = 0.15       # ...y lo que tiene que ganar al del derecho
+
+
+def onda_al_reves(a, b, rango=150):
+    """¿Es a (mono a AR) la onda de b con la polaridad invertida? (parecido del derecho, parecido del revés) si lo es;
+    None si no. Lo dicen al menos dos ventanas de 20 s en el mismo desfase (las de ventanas_desfase)."""
+    bien, mal = [], []
+    for t0 in (60, 180, 300, 420, 600):
+        s, W, S = t0 * AR, 20 * AR, rango * AR
+        if s + W > len(a):
+            break
+        lo, hi = max(0, s - S), min(len(b), s + W + S)
+        c = ncc_curve(a[s:s + W], b[lo:hi])
+        if c is None:
+            continue
+        for lista, q in ((bien, c), (mal, -c)):
+            i = int(np.argmax(q))
+            lista.append(((lo + i - s) / AR, float(q[i])))
+        if bien[-1][1] >= 0.6 and bien[-1][1] >= mal[-1][1]:     # (va del derecho: no hace falta mirar más)
+            return None
+    (_, derecho, _), (n, reves, _) = coherencia(bien), coherencia(mal)
+    return (derecho, reves) if n >= 2 and reves >= POLARIDAD_MIN and reves >= derecho + POLARIDAD_GANA else None
 
 
 def coherencia(ventanas):
@@ -8401,36 +8486,217 @@ MONTADO_MAXIMO = 12              # trechos que se corrigen como mucho: con más,
 MONTADO_MINUTOS = 0.25           # minutos con alguna medida, del total, para poder decir que se ha comprobado
 
 
+# Con las subidas solas hacen falta MONTADO_SEGUIDAS ventanas seguidas. Si además los graves y la voz dicen lo mismo, la
+# ventana cuenta más, y más aún si se parecen mucho (1.4.39): en El increíble Hulk 2x12, 31:18-31:30, tres ventanas decían
+# 331 ms tarde, dos de ellas con las tres señales (parecido de hasta 0,91), el usuario lo oía mal «y bastante» y no se
+# avisaba; en 37:05 y 37:34 del mismo episodio solo dos decían 126 ms, con 0,23-0,41, y él lo oye bien
+MONTADO_ACUERDO = 20.0           # ms que se pueden separar las tres señales de una ventana
+MONTADO_FUERTE = 0.55            # parecido de los graves y de la voz (con el margen de MONTADO_MARGEN) para contar más
+MONTADO_PESOS = (1.0, 4 / 3, 2.0)    # lo que cuenta cada ventana: las subidas solas, las tres de acuerdo, y muy parecidas
+
+
+def senales_montado(v):
+    """Las tres señales con que se comprueba el castellano montado: las subidas de energía, la envolvente de los graves y
+    la de la voz."""
+    return subidas_energia(v), envolvente_grave(v), envolvente_ar(v)
+
+
 def comprobar_montado(z, y, excluir=()):
-    """El castellano z ya montado (mono a AR, tiempo del resultado) frente al original y (mono a AR, remuestreado):
-    dict(n ventanas medidas, minutos con alguna medida, de cuántos, trechos [(desde, hasta, ms, ventanas)] que se
-    apartan; positivo: el castellano va adelantado; sesgo de la medida en ms). excluir: [(desde, hasta)] en s (rellenos
-    con el original)."""
+    """El castellano z ya montado (mono a AR, tiempo del resultado) frente al original y (mono a AR, remuestreado, o sus
+    senales_montado): dict(n ventanas medidas, minutos con alguna medida, de cuántos, trechos [(desde, hasta, ms,
+    ventanas)] que se apartan; positivo: el castellano va adelantado; sesgo de la medida en ms; sin_medida [(desde, hasta)]
+    de medio minuto o más sin ninguna medida). excluir: [(desde, hasta)] en s (rellenos con el original)."""
     largo, paso = MONTADO_VENTANA
-    fin = min(len(z), len(y)) / AR
+    sy = y if isinstance(y, tuple) else senales_montado(y)
+    fin = min(len(z), len(sy[0])) / AR
     libres = [float(t) for t in np.arange(MONTADO_BUSCA + 0.5, fin - largo - MONTADO_BUSCA - 0.5, paso)
               if not any(t < e1 and t + largo > e0 for e0, e1 in excluir)]
     minutos = {int(t // 60) for t in libres}
     if not libres:
-        return dict(n=0, minutos=0, de=0, trechos=[], sesgo=0.0)
-    C, pk = curvas_envolvente(subidas_energia(z), subidas_energia(y), [(t, 0.0) for t in libres], largo, MONTADO_BUSCA)
-    nb = C.shape[1] // 2
-    ms = np.arange(-nb, nb + 1)
-    med = [(t, float(k)) for t, c, k in zip(libres, C, pk) if np.isfinite(k) and c.max() >= CONTRASTE_FIABLE
-           and c.max() - c[np.abs(ms - k) > 150].max() >= MONTADO_MARGEN]
+        return dict(n=0, minutos=0, de=0, trechos=[], sesgo=0.0, sin_medida=[])
+    curvas = [curvas_envolvente(a, b, [(t, 0.0) for t in libres], largo, MONTADO_BUSCA)
+              for a, b in zip(senales_montado(z), sy)]
+    pk = curvas[0][1]
+    ms = np.arange(curvas[0][0].shape[1]) - curvas[0][0].shape[1] // 2
+
+    def clara(j, minimo):
+        return np.array([bool(np.isfinite(k) and c.max() >= minimo
+                              and c.max() - c[np.abs(ms - k) > 150].max() >= MONTADO_MARGEN) for c, k in zip(*curvas[j])])
+    sola = clara(0, CONTRASTE_FIABLE)
     # (las subidas se ven siempre unos ms antes que los graves, con los que se coloca: ese sesgo no es un desfase)
-    cerca = [k for _, k in med if abs(k) < 40]
-    sesgo = float(np.median(cerca)) if len(cerca) >= CONTRASTE_MIN_VENTANAS else 0.0
+    def sesgo_de(k, ok):
+        cerca = k[ok & (np.abs(np.where(np.isfinite(k), k, 999.0)) < 40)]
+        return float(np.median(cerca)) if len(cerca) >= CONTRASTE_MIN_VENTANAS else 0.0
+    sesgo = sesgo_de(pk, sola)
+    picos = np.stack([k - (sesgo if j == 0 else sesgo_de(k, c.max(axis=1) >= CONTRASTE_FIABLE))
+                      for j, (c, k) in enumerate(curvas)])
+    fuertes = np.stack([c.max(axis=1) for c, _ in curvas]) >= CONTRASTE_FIABLE
+    with np.errstate(invalid="ignore"):
+        juntas = np.isfinite(picos).all(axis=0) & fuertes.all(axis=0) & \
+            (picos.max(axis=0) - picos.min(axis=0) <= MONTADO_ACUERDO)
+    muy = clara(1, MONTADO_FUERTE) & clara(2, MONTADO_FUERTE)
+    peso = np.where(juntas, np.where(muy, MONTADO_PESOS[2], MONTADO_PESOS[1]), MONTADO_PESOS[0])
+    med = [(t, float(np.median(p_)) if j else float(p_[0]), float(q))
+           for t, p_, u, j, q in zip(libres, picos.T, sola, juntas, peso) if u or j]
     trechos, i = [], 0
     while i < len(med):
         j = i
         while j + 1 < len(med) and abs(med[j + 1][1] - med[i][1]) <= 40:
             j += 1
-        d = float(np.median([k for _, k in med[i:j + 1]])) - sesgo
-        if j - i + 1 >= MONTADO_SEGUIDAS and abs(d) >= MONTADO_MS:
+        d = float(np.median([k for _, k, _ in med[i:j + 1]]))
+        if abs(d) >= MONTADO_MS and sum(q for *_, q in med[i:j + 1]) >= MONTADO_SEGUIDAS - 0.01:
             trechos.append((med[i][0], med[j][0] + largo, d, j - i + 1))
         i = j + 1
-    return dict(n=len(med), minutos=len({int(t // 60) for t, _ in med}), de=len(minutos), trechos=trechos, sesgo=sesgo)
+    # lo que no se ha podido medir, con sus minutos: decir solo «en su sitio en todo lo que se puede medir» escondía el minuto
+    # descolocado del Hulk 2x13 (1.4.39)
+    sin_medida, previo = [], libres[0] - largo
+    for t in [t for t, *_ in med] + [libres[-1] + largo]:
+        if t - (previo + largo) >= 30.0:
+            sin_medida.append((previo + largo, t))
+        previo = t
+    return dict(n=len(med), minutos=len({int(t // 60) for t, *_ in med}), de=len(minutos), trechos=trechos, sesgo=sesgo,
+                sin_medida=sin_medida)
+
+
+# Un trozo del castellano que no encaja donde está (ni a ±CONTRASTE_LEJOS) se daba por otra mezcla, sin nada que medir. Puede
+# ser de otro sitio: en el AVI de El increíble Hulk 2x13 (1.4.39) la pista castellana traía 7,3 s de silencio digital metidos
+# donde el inglés sonaba, y el minuto siguiente iba 7 s tarde; encajaba clarísimo 7 s antes, pero nadie miraba tan lejos y
+# el informe decía «en su sitio en todo lo que se puede medir». Ahora se busca cada ventana en TODO el original, con las
+# subidas de energía de dos bandas, y vale si su mejor sitio de todo el episodio (no el mejor de por aquí: una música que se
+# repite encaja en varios) está cerca, destaca mucho más que el suyo y lo dicen varias seguidas
+TROZO_HZ = 100                   # Hz de las señales
+TROZO_BANDAS = ((60, 300), (300, 3500))
+TROZO_VENTANA = (15.0, 5.0)      # s de cada ventana y cada cuánto
+TROZO_CERCA = 30.0               # s: lo más lejos que puede estar su sitio
+TROZO_CLARO = 8.0                # desviaciones típicas que destaca su mejor sitio sobre todos los demás...
+TROZO_AQUI = 0.6                 # ...y lo que puede destacar, respecto a eso, donde está ahora (±0,6 s)
+TROZO_SEGUIDAS = 3               # ventanas seguidas que dicen el mismo sitio (±TROZO_IGUAL)
+TROZO_IGUAL = 0.04               # s
+
+
+def senales_trozo(x):
+    """Las subidas de energía de x (mono a AR) en cada banda de TROZO_BANDAS, a TROZO_HZ."""
+    H, out = AR // TROZO_HZ, []
+    x = np.asarray(x[:len(x) // H * H], np.float64)
+    for banda in TROZO_BANDAS:
+        e = np.log10((sosfiltfilt(butter(4, banda, btype="band", fs=AR, output="sos"), x).reshape(-1, H) ** 2).mean(1)
+                     + 1e-7)
+        out.append(uniform_filter1d(np.maximum(np.diff(e, prepend=e[:1]), 0.0), 3).astype(np.float32))
+    return out
+
+
+def buscar_trozos(z, y, excluir=()):
+    """Los trozos del castellano z ya montado (mono a AR, tiempo del resultado) que son de otro sitio del original y (mono a
+    AR, remuestreado): [(desde, hasta, s, ventanas)]; positivo: en el original suena más tarde (el castellano va
+    adelantado), como en comprobar_montado. excluir: [(desde, hasta)] en s (rellenos con el original)."""
+    sz, sy = senales_trozo(z), senales_trozo(y)
+    n, W = min(len(sz[0]), len(sy[0])), int(TROZO_VENTANA[0] * TROZO_HZ)
+    if n < 4 * W:
+        return []
+    N = sp_fft.next_fast_len(n + W, True)
+    F = [sp_fft.rfft(r[:n], N) for r in sy]
+    sumas = [(np.concatenate(([0.0], np.cumsum(r[:n], dtype=np.float64))),
+              np.concatenate(([0.0], np.cumsum(np.square(r[:n], dtype=np.float64))))) for r in sy]
+    # (lo que varía cada sitio del original; donde apenas suena nada, como si sonara algo: el parecido no sale de la nada)
+    raiz = []
+    for k1, k2 in sumas:
+        v = np.maximum(k2[W:] - k2[:-W] - (k1[W:] - k1[:-W]) ** 2 / W, 0.0)
+        raiz.append(np.sqrt(np.maximum(v, 0.05 * float(np.median(v)) + 1e-9)).astype(np.float32))
+    lejos = []
+    for t in np.arange(0.0, n / TROZO_HZ - TROZO_VENTANA[0], TROZO_VENTANA[1]):
+        if any(t < e1 and t + TROZO_VENTANA[0] > e0 for e0, e1 in excluir):
+            continue
+        i, total = int(round(t * TROZO_HZ)), 0.0
+        for a, Fr, rz in zip(sz, F, raiz):
+            u = a[i:i + W] - a[i:i + W].mean()
+            total = total + sp_fft.irfft(Fr * np.conj(sp_fft.rfft(u, N)), N)[:n - W + 1] / (
+                rz * max(float(np.sqrt((u ** 2).sum())), 1e-6))
+        desv = float(total.std())
+        if desv < 1e-9:
+            continue
+        k, media = int(np.argmax(total)), float(total.mean())
+        claro = (float(total[k]) - media) / desv
+        aqui = (float(total[max(0, i - 60):i + 61].max()) - media) / desv
+        d = k / TROZO_HZ - t
+        if 0.6 <= abs(d) <= TROZO_CERCA and claro >= TROZO_CLARO and aqui <= TROZO_AQUI * claro:
+            lejos.append((float(t), d))
+    out, i = [], 0
+    while i < len(lejos):
+        j = i
+        while (j + 1 < len(lejos) and lejos[j + 1][0] - lejos[j][0] <= 2 * TROZO_VENTANA[1] + 0.01
+               and abs(lejos[j + 1][1] - lejos[j][1]) <= TROZO_IGUAL):
+            j += 1
+        if j - i + 1 >= TROZO_SEGUIDAS:
+            out.append((lejos[i][0], lejos[j][0] + TROZO_VENTANA[0], float(np.median([d for _, d in lejos[i:j + 1]])),
+                        j - i + 1))
+        i = j + 1
+    return out
+
+
+def desfase_mas_dicho(x, y_golpes, a_, b_, Lr, sesgo=0.0):
+    """El desfase (s) que más ventanas de x (mono a AR) dicen entre a_ y b_ (s del doblaje), buscado a ±MONTADO_BUSCA de Lr
+    (se coloque ahora como se coloque: en un trecho puede haber varios tramos, y lo que se aparta se ha medido respecto a uno
+    de ellos), o None. sesgo: ms que la medida se aparta siempre (comprobar_montado)."""
+    largo = MONTADO_VENTANA[0]
+    i0, o0 = max(0.0, a_ - 1.0), max(0.0, a_ - 1.0 + Lr - MONTADO_BUSCA - 1.0)
+    X = subidas_energia(x[int(i0 * AR):int((b_ + 1.0) * AR)])
+    Y = subidas_energia(y_golpes[int(o0 * AR):int((b_ + Lr + MONTADO_BUSCA + 2.0) * AR)])
+    vs = [(float(q - i0), Lr + i0 - o0) for q in np.arange(a_, b_ - largo + 1e-6, 0.5)]
+    if not vs:
+        return None
+    C, pk = curvas_envolvente(X, Y, vs, largo, MONTADO_BUSCA)
+    pk = np.array([k for c, k in zip(C, pk) if np.isfinite(k) and c.max() >= CONTRASTE_FIABLE])
+    if not len(pk):
+        return None
+    votos = [(np.abs(pk - k) <= 20).sum() for k in pk]
+    return Lr + (float(np.median(pk[np.abs(pk - pk[int(np.argmax(votos))]) <= 20])) - sesgo) / 1000
+
+
+def repasar_trozos(x, y_golpes, L, cortes, dur, en_len, db):
+    """Los trozos del castellano que, montado como va a quedar, son de otro sitio (buscar_trozos), a donde encajan: lo que
+    sobra antes (un silencio metido, metraje repetido) se quita, y donde falta castellano queda el hueco. Cada uno se queda
+    solo si allí encajan los golpes claramente mejor. Devuelve (L, cortes, líneas del informe, movidos [(desde, hasta) en s
+    del resultado, ya en su sitio, y lo que se apartaba en s], los que se quedan como estaban, como en buscar_trozos)."""
+    L, cortes, lineas, movidos, quedan = list(L), list(cortes), [], [], []
+    for a, b, d, n in buscar_trozos(montar(x.reshape(-1, 1), AR, 0.0, L, cortes, en_len, 0)[0][:, 0], y_golpes):
+        ini, fin = limites(cortes, L, dur)
+        centro = (a + b) / 2
+        i = min(range(len(L)), key=lambda k: max(ini[k] + L[k] - centro, centro - fin[k] - L[k], 0.0))
+        d0, d1 = a - L[i], b - L[i]
+        que = (f"Trozo de otro sitio: {mmss(a)}-{mmss(b)} del resultado, el castellano no encaja ahí y sí {abs(d):.2f} s "
+               f"{'después' if d > 0 else 'antes'} ({n} ventanas seguidas)")
+        Ln = desfase_mas_dicho(x, y_golpes, d0, d1, L[i] + d)
+        Ln = L[i] + d if Ln is None or abs(Ln - L[i] - d) > 0.1 else Ln
+        en = lambda q: next((k for k in range(len(L)) if ini[k] <= q < fin[k]), len(L) - 1 if q > 0 else 0)
+        margen = TROZO_VENTANA[0]
+        lados = []
+        for lo, hi, entra in ((max(0.0, d0 - margen), d0 + margen / 2, True), (d1 - margen / 2, min(dur, d1 + margen), False)):
+            fuera = L[en(lo if entra else hi)]
+            if (lo <= 1.0 and entra) or (hi >= dur - 1.0 and not entra):
+                lados.append(None)
+                continue
+            antes, despues = (fuera, Ln) if entra else (Ln, fuera)
+            lo, hi = acotar_cambio(x, y_golpes, lo, hi, antes, despues)
+            quita = max(antes - despues, 0.0)
+            # (lo que se quita tiene que caber entre los dos lados: lo de en medio no va con ninguno)
+            falta = quita - (hi - lo)
+            if falta > 0:
+                lo, hi = max(0.0, lo - falta / 2), min(dur, hi + falta / 2)
+            lados.append(punto_entre(db, lo, hi, despues - antes))
+        if lados[0] is not None and lados[1] is not None and lados[1]["c"] - lados[0]["c"] < 5.0:
+            lineas.append(que + ", pero no hay dónde cortarlo; se deja")
+            quedan.append((a, b, d, n))
+            continue
+        nL, nc = poner_trecho(L, cortes, lados[0], lados[1], Ln, dur)
+        gana = float(golpes_entre_dos(x, y_golpes, d0 + 4.0, d1 - 4.0, Ln, L[i]).sum())
+        if gana > ACOTAR_DUDA:
+            L, cortes = nL, nc
+            lineas.append(que + "; se lleva a su sitio")
+            movidos.append((max(0.0, a + d), b + d, d))
+        else:
+            lineas.append(que + ", pero los golpes no lo confirman; se deja")
+            quedan.append((a, b, d, n))
+    return L, cortes, lineas, movidos, quedan
 
 
 def poner_trecho(L, cortes, c0, c1, Ln, dur):
@@ -8455,34 +8721,85 @@ def poner_trecho(L, cortes, c0, c1, Ln, dur):
     return nL, nc
 
 
-def repasar_trechos(x, y_golpes, L, cortes, dur, en_len, db):
+# La guía puede dar varios saltos seguidos (una cabecera remontada) que el castellano no da. En la de El increíble Hulk 2x14
+# (1.4.39), seis trozos de 3-25 s en un minuto, a 2,46, 1,86, 1,43, 2,46...: en ninguno cabe una medida que valga por sí
+# sola, pero sumando las de todos, un solo desfase encajaba el séxtuple que los suyos. Ahí el castellano va seguido
+RACHA_TROZO = 30.0               # s: los trozos de la racha duran menos...
+RACHA_TROZOS = 3                 # ...van al menos tantos seguidos...
+RACHA_SUYO = 0.2                 # ...y cada uno se parece menos de esto donde está (media de las tres señales)
+RACHA_PARECIDO = 0.12            # el desfase único: parecido medio de toda la racha...
+RACHA_GANA = 2.0                 # ...y cuántas veces el de cualquier otro, y el de los suyos
+
+
+def quitar_rachas(x, sy, L, cortes, dur):
+    """Las rachas de trozos cortos sin medir a las que les vale un solo desfase, juntas con él. x: la pista doblada (mono a
+    AR); sy: senales_montado del original. Devuelve (L, cortes, líneas del informe)."""
+    L, cortes, lineas = list(L), list(cortes), []
+    largo, paso = MONTADO_VENTANA
+
+    def medir(i, j):
+        """(parecidos medios de la racha i-j para cada desfase, esos desfases, parecido de cada trozo donde está)"""
+        a, b = ini[i], fin[j]
+        medio = (min(L[i:j + 1]) + max(L[i:j + 1])) / 2
+        busca = (max(L[i:j + 1]) - min(L[i:j + 1])) / 2 + CONTRASTE_BUSCA
+        ts = [float(t) for t in np.arange(a, b - largo + 1e-6, paso)]
+        if not ts:
+            return None
+        o, q = max(0.0, a - 1.0), max(0.0, a + medio - busca - 2.0)
+        X = senales_montado(x[int(o * AR):int((b + 1.0) * AR)])
+        C = sum(curvas_envolvente(u, w[int(q * AR):int((b + medio + busca + 2.0) * AR)],
+                                  [(t - o, medio + o - q) for t in ts], largo, busca)[0] for u, w in zip(X, sy)) / len(sy)
+        n = C.shape[1] // 2
+        suyos = {k: [] for k in range(i, j + 1)}
+        for fila, t in zip(C, ts):
+            k = max(k for k in range(i, j + 1) if k == i or ini[k] <= t + largo / 2)
+            d = n + int(round((L[k] - medio) * 1000))
+            suyos[k].append(float(fila[max(0, d - 20):d + 21].max()))
+        return C.mean(0), medio + (np.arange(C.shape[1]) - n) / 1000, suyos
+
+    i = 0
+    while i < len(L):
+        ini, fin = limites(cortes, L, dur)
+        j = i
+        while j < len(L) and fin[j] - ini[j] < RACHA_TROZO:
+            j += 1
+        # (fuera de la racha los de los lados que sí encajan donde están)
+        m = medir(i, j - 1) if j - i >= RACHA_TROZOS else None
+        while m is not None:
+            bien = [k for k, v_ in m[2].items() if v_ and np.mean(v_) >= RACHA_SUYO]
+            if not bien:
+                break
+            i0, j0 = (bien[0] + 1, j) if bien[0] - i <= j - 1 - bien[0] else (i, bien[0])
+            i, j = i0, j0
+            m = medir(i, j - 1) if j - i >= RACHA_TROZOS else None
+        if m is not None:
+            S, ds, suyos = m
+            k = int(np.argmax(S))
+            otro = float(S[np.abs(ds - ds[k]) > 0.15].max())
+            suyo = float(np.mean([v_ for vs in suyos.values() for v_ in vs]))
+            if S[k] >= RACHA_PARECIDO and S[k] >= RACHA_GANA * max(otro, suyo):
+                lineas.append(f"Racha de cortes: {mmss(ini[i])}-{mmss(fin[j - 1])} del doblaje, los {j - i - 1} cortes que da ahí la "
+                              f"guía no los da el castellano (su sonido encaja todo seguido, {S[k]:.2f} frente a {suyo:.2f}): va "
+                              "sin cortar")
+                L[i:j], cortes[i:j - 1] = [float(ds[k])], []
+                j = i + 1
+        i = max(j, i + 1)
+    return L, cortes, lineas
+
+
+def repasar_trechos(x, y_golpes, L, cortes, dur, en_len, db, sy=None):
     """Repaso de lo que, montado como va a quedar, sigue fuera de su sitio en un trecho corto (comprobar_montado: el
     contraste mide con ventanas de 15 s y un trecho de 20 s dentro de un trozo no lo ve). Cada uno de MONTADO_CORREGIR o
     más se lleva a su sitio, con sus bordes donde cambia el sonido (acotar_cambio); si al lado ya va así, lo que estaba
     mal era el corte, y se mueve. Se queda solo si al volver a medir desaparece sin que salga otro. Devuelve (L, cortes,
-    líneas del informe)."""
-    sesgo = [0.0]
+    líneas del informe). sy: las senales_montado del original, si ya están."""
+    sesgo, sy = [0.0], sy or senales_montado(y_golpes)
 
     def medir(L_, c_):
-        m = comprobar_montado(montar(x.reshape(-1, 1), AR, 0.0, L_, c_, en_len, 0)[0][:, 0], y_golpes)
+        m = comprobar_montado(montar(x.reshape(-1, 1), AR, 0.0, L_, c_, en_len, 0)[0][:, 0], sy)
         sesgo[0] = m["sesgo"]
         return [q for q in m["trechos"] if abs(q[2]) >= MONTADO_CORREGIR]
 
-    def desfase_de(a_, b_, Lr):
-        """El desfase (s) que más ventanas de x dicen entre a_ y b_ (s del doblaje), se coloque ahora como se coloque (en un
-        trecho puede haber varios tramos, y lo que se aparta se ha medido respecto a uno de ellos), o None."""
-        i0, o0 = max(0.0, a_ - 1.0), max(0.0, a_ - 1.0 + Lr - MONTADO_BUSCA - 1.0)
-        X = subidas_energia(x[int(i0 * AR):int((b_ + 1.0) * AR)])
-        Y = subidas_energia(y_golpes[int(o0 * AR):int((b_ + Lr + MONTADO_BUSCA + 2.0) * AR)])
-        vs = [(float(q - i0), Lr + i0 - o0) for q in np.arange(a_, b_ - largo + 1e-6, 0.5)]
-        if not vs:
-            return None
-        C, pk = curvas_envolvente(X, Y, vs, largo, MONTADO_BUSCA)
-        pk = np.array([k for c, k in zip(C, pk) if np.isfinite(k) and c.max() >= CONTRASTE_FIABLE])
-        if not len(pk):
-            return None
-        votos = [(np.abs(pk - k) <= 20).sum() for k in pk]
-        return Lr + (float(np.median(pk[np.abs(pk - pk[int(np.argmax(votos))]) <= 20])) - sesgo[0]) / 1000
     malo = lambda ts: sum(b - a for a, b, _, _ in ts)
     largo = MONTADO_VENTANA[0]
     L, cortes, lineas, vistos = list(L), list(cortes), [], []
@@ -8500,7 +8817,7 @@ def repasar_trechos(x, y_golpes, L, cortes, dur, en_len, db):
         i = min(range(len(L)), key=lambda k: max(ini[k] + L[k] - centro, centro - fin[k] - L[k], 0.0))
         que = (f"Repaso del castellano montado: {mmss(t[0])}-{mmss(t[1])} del resultado, seguía {abs(t[2]):.0f} ms "
                f"{'adelantado' if t[2] > 0 else 'tarde'} ({t[3]} ventanas)")
-        Ln = desfase_de(t[0] - L[i], t[1] - L[i], L[i])
+        Ln = desfase_mas_dicho(x, y_golpes, t[0] - L[i], t[1] - L[i], L[i], sesgo[0])
         if Ln is None:
             Ln = L[i] + t[2] / 1000
         d0, d1 = t[0] - L[i], t[1] - L[i]
@@ -8528,6 +8845,97 @@ def repasar_trechos(x, y_golpes, L, cortes, dur, en_len, db):
             lineas.append(que + "; se lleva a su sitio")
         else:
             lineas.append(que + ", pero moverlo no lo arregla; se deja")
+
+
+def residuos_por_tramos(vc, L, montado, maximo, fijos=()):
+    """Los tramos del castellano que, ya montado, se apartan más de maximo ms según verificar_contraste (vc): [(desde, hasta
+    en s del resultado, ms, ventanas, seguro)]; positivo: en el original suena más tarde, el castellano va adelantado. Con
+    menos de CONTRASTE_FIRME ventanas solo es seguro si comprobar_montado (montado), con sus tres señales, ve ahí algo hacia
+    el mismo lado: en El increíble Hulk 2x12, 36:52-37:53, tres ventanas decían 240 ms tarde y el usuario lo oye perfecto
+    (1.4.39). fijos: [(desde, hasta)] en s del doblaje colocados con la imagen porque el sonido medía poco: eso mismo es lo que
+    dice aquí, y ya tiene su aviso."""
+    out = []
+    for i, ((n, med), (a0, a1)) in enumerate(zip(vc["por_seg"], vc["coloc"])):
+        centro = (a0 + a1) / 2 - L[i] if i < len(L) else None
+        if med is None or n < 3 or abs(med) <= maximo or (centro is not None and any(f0 <= centro <= f1 for f0, f1 in fijos)):
+            continue
+        seguro = (n >= CONTRASTE_FIRME or montado is None or not montado["n"]
+                  or any(a0 < t1 and t0 < a1 and d * med > 0 for t0, t1, d, _ in montado["trechos"]))
+        out.append((a0, a1, med, n, seguro))
+    return out
+
+
+# El contraste corta el castellano cada vez que se aparta 15 ms: en los AVI de El increíble Hulk T2 eran 20-30 cortes por
+# episodio (a mano, el usuario hace unos 4) y casi la mitad corregían menos de 100 ms. Él nota 100 ms, y 50 no («una tolerancia
+# de 100 ms yo sí la noto, al menos en 50 ms»): los trozos seguidos a los que les vale un mismo desfase sin que ninguno quede
+# a más de eso van juntos, con ese, sin cortar entre ellos (1.4.39). Los largos, menos: con 45 ms para todos, un tercio de
+# cada episodio iba a más de 30 ms por quitar uno o dos cortes más; así, un 5 %
+TOLERANCIA_TROZOS = 0.045        # s (y unos 5 ms que puede fallar la medida)
+TOLERANCIA_LARGOS = (90.0, 0.030)    # s: desde esto, el trozo es largo, y lo que se puede apartar
+TROZO_MINIMO = 0.5               # s
+
+
+def juntar_trozos_cerca(L, cortes, dur, aparte=()):
+    """Los tramos seguidos que caben en un mismo desfase (ninguno a más de TOLERANCIA_TROZOS de él, o de TOLERANCIA_LARGOS si
+    es largo), juntos y con los menos cortes que se puede; el desfase, el que menos aparta al conjunto (la mediana, con lo que dura cada uno). Uno de menos de TROZO_MINIMO
+    entre dos que van igual sobra: son dos cortes para nada. aparte: [(desde, hasta)] en s del doblaje; los tramos que los
+    tocan se quedan como están. Devuelve (L, cortes, cuántos se han quitado)."""
+    L, cortes, de = list(L), list(cortes), len(cortes)
+    i = 1
+    while i < len(L) - 1:
+        ini, fin = limites(cortes, L, dur)
+        if fin[i] - ini[i] < TROZO_MINIMO and abs(L[i + 1] - L[i - 1]) <= 2 * TOLERANCIA_LARGOS[1]:
+            # (queda el corte de un lado, por si los dos no van exactamente igual; si van igual, se junta abajo)
+            del L[i], cortes[i]
+        else:
+            i += 1
+    ini, fin = limites(cortes, L, dur)
+    tol = [TOLERANCIA_LARGOS[1] if b - a >= TOLERANCIA_LARGOS[0] else TOLERANCIA_TROZOS for a, b in zip(ini, fin)]
+    solo = [any(ini[k] < q1 and q0 < fin[k] for q0, q1 in aparte) for k in range(len(L))]
+    # (los desfases que les valen a todos los del grupo: de «desde» a «hasta»)
+    grupos = [[[0], L[0] - tol[0], L[0] + tol[0]]]
+    for i in range(1, len(L)):
+        desde, hasta = max(grupos[-1][1], L[i] - tol[i]), min(grupos[-1][2], L[i] + tol[i])
+        if desde <= hasta and not solo[i] and not solo[i - 1]:
+            grupos[-1] = [grupos[-1][0] + [i], desde, hasta]
+        else:
+            grupos.append([[i], L[i] - tol[i], L[i] + tol[i]])
+    nL = []
+    for g, desde, hasta in grupos:
+        orden = sorted(g, key=lambda k: L[k])
+        peso = np.cumsum([fin[k] - ini[k] for k in orden])
+        centro = L[orden[min(len(g) - 1, int(np.searchsorted(peso, peso[-1] / 2)))]]
+        nL.append(float(np.clip(centro, desde, hasta)))
+    nc = [cortes[g[0] - 1] for g, _, _ in grupos[1:]]
+    return nL, nc, de - len(nc)
+
+
+def quitar_cortes_de_mas(x, sy, L, cortes, dur, en_len):
+    """juntar_trozos_cerca, comprobado: montado con los trozos juntos, lo que salga fuera de su sitio y antes no salía (un
+    trozo que ya llevaba algo de error dentro) se queda como estaba. sy: senales_montado del original. Devuelve (L, cortes,
+    cuántos cortes menos)."""
+    if juntar_trozos_cerca(L, cortes, dur)[2] == 0:
+        return L, cortes, 0
+
+    def medir(L_, c_):
+        return comprobar_montado(montar(x.reshape(-1, 1), AR, 0.0, L_, c_, en_len, 0)[0][:, 0], sy)["trechos"]
+    antes, aparte = medir(L, cortes), []
+    for _ in range(3):
+        nL, nc, quitados = juntar_trozos_cerca(L, cortes, dur, aparte=aparte)
+        if not quitados:
+            break
+        ini, fin = limites(nc, nL, dur)
+        nuevos = []
+        for a, b, d, _n in medir(nL, nc):
+            if any(a < b1 and a1 < b and abs(d - d1) <= 10 for a1, b1, d1, _ in antes):
+                continue
+            m = (a + b) / 2
+            i = min(range(len(nL)), key=lambda k: max(ini[k] + nL[k] - m, m - fin[k] - nL[k], 0.0))
+            nuevos.append((a - nL[i], b - nL[i]))
+        if not nuevos:
+            return nL, nc, quitados
+        aparte += nuevos
+    return L, cortes, 0
 
 
 # ventanas buenas de un tramo que, ya contrastado, siguen diciendo que va desplazado... (1.4.31: como lo firme del
@@ -13022,6 +13430,47 @@ def parecido_pista(a, b):
     return c
 
 
+# La guía se reconoce por sus diálogos (dialogos_iguales), que no dependen del máster ni de cómo esté la onda. Si son los del
+# original y la onda apenas se parece, no es «otro máster»: le pasa algo, y se busca qué (enderezar_guia). Probado con el
+# inglés de un episodio estropeado de 21 maneras (1.4.39): la onda fallaba con la polaridad invertida (0,45), un canal del
+# revés (0,31), solo lo que no es voz (L-R, 0,31), un zumbido de 50 Hz (0,39) o una cinta que baila (0,36); los diálogos
+# daban 0,91-1,00 en todas, y 0,40 el castellano. Bajar el mínimo de la onda (GUIA_IDIOMA_MIN, 1.4.30) solo lo tapaba
+ONDA_GUIA = 0.4             # parecido de la onda (cuartil bajo de sus ventanas de diálogo) con el que se puede medir
+ONDA_GUIA_GANA = 0.1        # lo que tiene que mejorar otra señal (del revés, un solo canal...) para medir con ella
+
+
+def enderezar_guia(x, en_m, lugares):
+    """La pista x (n, 2), con los mismos diálogos que el original, pero con la onda poco parecida: la señal suya que mejor
+    encaja con en_m (el original en mono) en los lugares de dialogos_iguales [(muestra de x, la de en_m)], ±50 ms, con los dos
+    signos. Devuelve (señal (n, 2), qué se le ha hecho o "", parecido de antes, parecido de ahora)."""
+    W, B = 5 * AR, int(0.05 * AR)
+    I, D = x[:, 0], x[:, 1]
+    suma = I + D
+    senales = [("", suma), ("solo su canal izquierdo", 2 * I), ("solo su canal derecho", 2 * D),
+               ("la diferencia de sus canales (uno va al revés)", I - D)]
+    senales.append(("sin sus graves (un zumbido)", sosfiltfilt(butter(4, 150, btype="high", fs=AR, output="sos"),
+                                                                np.asarray(suma, np.float64)).astype(np.float32)))
+    medidas = []
+    for nombre, z in senales:
+        bien, mal = [], []
+        for s, o in lugares:
+            if o - B < 0 or o + W + B > len(en_m) or s + W > len(z):
+                continue
+            c = ncc_curve(z[s:s + W], en_m[o - B:o + W + B])
+            bien.append(float(c.max()) if c is not None else 0.0)
+            mal.append(float(-c.min()) if c is not None else 0.0)
+        if len(bien) < 10:
+            return x, "", 0.0, 0.0
+        medidas += [(float(np.percentile(bien, 25)), nombre, z, 1),
+                    (float(np.percentile(mal, 25)), (nombre + ", " if nombre else "") + "con la onda al revés", z, -1)]
+    antes = medidas[0][0]
+    mejor = max(medidas, key=lambda m: m[0])
+    if mejor[0] < antes + ONDA_GUIA_GANA:
+        return x, "", antes, antes
+    _, nombre, z, signo = mejor
+    return (np.stack([z, z], axis=1) * (0.5 * signo)).astype(np.float32), nombre, antes, mejor[0]
+
+
 CASTELLANO = re.compile(r"castellano|espa[ñn]a|spain|europe|es-es", re.I)
 LATINO = re.compile(r"latin|latam|m[ée]xic|hispanoam|419", re.I)
 
@@ -13038,7 +13487,8 @@ def elegir_pistas(es_path, en8, pista=None, guia=None, p=print, audios=None, idi
     la versión original solo se reconoce por el idioma (con la envolvente, una doblada con la misma música y efectos
     se parece casi tanto).
     Devuelve (pista doblada, pista guía o None, audio a 8 kHz con el que medir, avisos, otras pistas
-    dobladas, que se sincronizan con los mismos cortes, y la duración en s de la doblada)."""
+    dobladas, que se sincronizan con los mismos cortes, la duración en s de la doblada, y si la guía se tiene que
+    medir con la envolvente porque ninguna onda suya se parece a la del original, aunque los diálogos sean los mismos)."""
     st = pistas_audio(es_path)
     if not st:
         raise RuntimeError(f"no hay audio en {es_path}")
@@ -13047,7 +13497,7 @@ def elegir_pistas(es_path, en8, pista=None, guia=None, p=print, audios=None, idi
             raise RuntimeError(f"{os.path.basename(es_path)} solo tiene {len(st)} pista(s) de audio")
     if len(st) == 1:
         x = audios[0] if audios else cargar(es_path, st[0], AR, 2)
-        return st[0], None, x, [], [], len(x) / AR
+        return st[0], None, x, [], [], len(x) / AR, False
 
     en_m = en8[:, 0] + en8[:, 1]
     audio = audios or [cargar(es_path, s, AR, 2) for s in st]      # ya cargadas al mirar la velocidad
@@ -13082,19 +13532,25 @@ def elegir_pistas(es_path, en8, pista=None, guia=None, p=print, audios=None, idi
     # sin idioma que lo diga ni el parecido de la misma mezcla, la versión original se reconoce por sus diálogos: van
     # con los del original (dialogo_igual con las envolventes de la banda de la voz, que no dependen del máster ni del
     # MP3); los de un doblaje no, aunque comparta la música y los efectos. El increíble Hulk 3x03 en AVI sin idioma: el
-    # inglés 0,96 y el castellano 0,35 (con su música 0,91 de parecido). Solo si ninguna es ya la versión original y lo
-    # cumple una sola, con margen
+    # inglés 0,96 y el castellano 0,35 (con su música 0,91 de parecido). Solo si lo cumple una sola, con margen; y
+    # entonces las demás sin idioma no lo son, aunque su música las haga parecerse (1.4.39; el castellano del Hulk 2x06,
+    # 0,84, salía como versión original: era la primera pista y se eligió de casualidad). También con idioma, si la
+    # versión original se parece poco: sus diálogos dicen si es ella y le pasa algo a su onda (enderezar_guia)
     por_voz = [False] * len(st)
     sin_idioma = [i for i, t in enumerate(por_idioma) if t is None]
-    if len(st) > 1 and sin_idioma and not any(vo):
+    dlg, lugares = None, []
+    if sin_idioma or any((t or i + 1 == guia) and c < PARECIDO_ORIGINAL
+                         for i, (t, c) in enumerate(zip(por_idioma, parecido))):
         en_e_voz = envolvente_ar(en_m)
         envs = [envolvente_ar(x[:, 0] + x[:, 1]) for x in audio]
-        dlg = dialogos_iguales(envs, en_e_voz, int(np.argmax(parecido)))
-        envs = None
+        dlg = dialogos_iguales(envs, en_e_voz, int(np.argmax(parecido)), lugares)
+        envs = en_e_voz = None
         altas = [i for i in sin_idioma if dlg[i] >= DIALOGO_IGUAL]
         if len(altas) == 1 and all(dlg[j] <= dlg[altas[0]] - VOZ_ORIGINAL_MARGEN for j in range(len(st)) if j != altas[0]):
-            vo[altas[0]] = por_voz[altas[0]] = True
-        p("Pistas sin idioma, por sus diálogos (iguales a los del original): " + " · ".join(
+            por_voz[altas[0]] = not vo[altas[0]]
+            for i in sin_idioma:
+                vo[i] = i == altas[0]
+        p(f"Pistas {'sin idioma, ' if sin_idioma else ''}por sus diálogos (iguales a los del original): " + " · ".join(
             f"{i + 1}: {d:.2f}" for i, d in enumerate(dlg)))
     avisos = []
     p("Pistas del doblaje: " + " · ".join(
@@ -13116,8 +13572,11 @@ def elegir_pistas(es_path, en8, pista=None, guia=None, p=print, audios=None, idi
         # (con el tono corregido la onda no coincide nunca, ni con la versión original: se compara la envolvente)
         igual_a = ((lambda x: dialogo_igual(envolvente_ar(x[:, 0] + x[:, 1]), en_e)) if con_envolvente else
                    (lambda x: dialogo_igual(x[:, 0] + x[:, 1], en_m)))
-        if not vo[ip] and igual_a(audio[ip]) >= DIALOGO_IGUAL:
-            igual = [igual_a(x) for x in audio]
+        # (con los diálogos ya medidos y alguna pista que claramente no los tiene, ellos: la onda puede ir al revés)
+        por_dlg = (dlg is not None and dlg[ip] >= DIALOGO_IGUAL
+                   and min(dlg) <= dlg[ip] - VOZ_ORIGINAL_MARGEN)
+        if not vo[ip] and (por_dlg or igual_a(audio[ip]) >= DIALOGO_IGUAL):
+            igual = dlg if por_dlg else [igual_a(x) for x in audio]
             vo = [g >= DIALOGO_IGUAL for g in igual]
             p(f"Las etiquetas de idioma no cuadran con el audio: la pista {ip + 1} suena igual que el original "
               f"(diálogos iguales {igual[ip]:.2f}); se eligen las pistas por el audio: "
@@ -13138,7 +13597,9 @@ def elegir_pistas(es_path, en8, pista=None, guia=None, p=print, audios=None, idi
         # la versión original que más se parezca: con el mismo montaje, aunque sea otra mezcla, se mide mejor que
         # con el doblaje (si se le parece claramente más)
         cand = [i for i in range(len(st)) if i != ip and vo[i] and (
-            parecido[i] >= PARECIDO_ORIGINAL or (por_idioma[i] and parecido[i] >= 0.5 and parecido[i] > parecido[ip] + 0.1)
+            parecido[i] >= PARECIDO_ORIGINAL
+            or (dlg is not None and dlg[i] >= DIALOGO_IGUAL and dlg[i] >= dlg[ip] + VOZ_ORIGINAL_MARGEN)
+            or (por_idioma[i] and parecido[i] >= 0.5 and parecido[i] > parecido[ip] + 0.1)
             or ((por_idioma[i] or por_voz[i]) and parecido[i] >= GUIA_IDIOMA_MIN
                 and parecido[i] >= parecido[ip] + GUIA_IDIOMA_MARGEN))]
         ig = max(cand, key=lambda i: parecido[i]) if cand else None
@@ -13146,13 +13607,27 @@ def elegir_pistas(es_path, en8, pista=None, guia=None, p=print, audios=None, idi
         ig = None
     if vo[ip]:
         avisos.append(f"la pista {ip + 1} parece la versión original: ¿seguro que es la doblada?")
+    # la guía con los mismos diálogos y otra onda: se endereza y, si no hay manera, se mide con su envolvente (1.4.39)
+    guia_env = False
+    if (ig is not None and not con_envolvente and dlg is not None and dlg[ig] >= DIALOGO_IGUAL
+            and parecido[ig] < PARECIDO_ORIGINAL):
+        audio[ig], como, antes, ahora = enderezar_guia(audio[ig], en_m, lugares)
+        if como:
+            p(f"Guía (pista {ig + 1}): los mismos diálogos que el original ({dlg[ig]:.2f}), pero su onda se parecía poco "
+              f"({antes:.2f}); se mide con {'ella ' if como.startswith(('con', 'sin')) else ''}{como} ({ahora:.2f})")
+        if ahora < ONDA_GUIA:
+            guia_env = True
+            motivo = (f"la onda de la pista {ig + 1} (la guía) no se parece a la del original ({ahora:.2f}) aunque los diálogos "
+                      f"son los mismos ({dlg[ig]:.2f})")
+            p(f"Guía: {motivo}; no va al revés, ni es cosa de un canal ni de un zumbido (¿una cinta cuya velocidad "
+              "baila?): se mide con su envolvente")
     p(f"Se sincroniza la pista {ip + 1}" + (
         f"; guía: pista {ig + 1} (versión original, se mide con ella y se da por hecho que va "
         f"sincronizada con la {ip + 1} dentro del archivo)" if ig is not None else "; sin pista guía"))
     # las versiones originales no se repiten: ya van en el vídeo original
     otras = [st[i] for i in range(len(st)) if i not in (ip, ig) and not vo[i]]
     return (st[ip], (st[ig] if ig is not None else None), audio[ig if ig is not None else ip], avisos, otras,
-            len(audio[ip]) / AR)
+            len(audio[ip]) / AR, guia_env)
 
 
 DIALOGO_IGUAL = 0.8     # una pista con los diálogos tan iguales al original es la versión original
@@ -13178,13 +13653,17 @@ def dialogo_igual(a, b):
     return float(np.percentile(cs, 25)) if len(cs) >= 10 else 0.0
 
 
-def dialogos_iguales(envs, b, guia):
+def dialogos_iguales(envs, b, guia, lugares=None):
     """dialogo_igual de varias pistas del mismo archivo (envs: sus envolventes de la banda de la voz) frente al original
-    b, siguiendo el desfase ventana a ventana con la pista guia (la que más se parece): las del mismo archivo van a la par,
-    y con uno solo para todo el episodio lo que falta o sobra se va sumando y deja de caber en la búsqueda (El increíble
-    Hulk 3x07: 7 s a lo largo del episodio; el inglés salía 0,43 frente a 0,97 siguiéndolo)."""
+    b, siguiendo el desfase ventana a ventana con la que mejor encaja (empezando por guia, la que más se parece): las del
+    mismo archivo van a la par, y con uno solo para todo el episodio lo que falta o sobra se va sumando y deja de caber en
+    la búsqueda (El increíble Hulk 3x07: 7 s a lo largo del episodio; el inglés salía 0,43 frente a 0,97 siguiéndolo).
+    lugares: lista a la que se añade dónde encaja la que mejor lo hace [(muestra de la pista, la de b)]."""
     W, S = 5 * AR, 3 * AR
-    lag = int(round(desfase_inicial(envs[guia], b)[0] * AR))
+    iniciales = [desfase_inicial(envs[guia], b)]
+    if iniciales[0][1] < DIALOGO_IGUAL:     # (la de más parecido puede no ser la de los mismos diálogos)
+        iniciales += [desfase_inicial(e_, b) for i, e_ in enumerate(envs) if i != guia]
+    lag = int(round(max(iniciales, key=lambda x: x[1])[0] * AR))
     cs = [[] for _ in envs]
     for f in np.linspace(0.05, 0.95, 40):
         s = int(f * max(len(envs[guia]) - W, 0))
@@ -13197,8 +13676,11 @@ def dialogos_iguales(envs, b, guia):
             medidas.append((float(c.max()), int(np.argmax(c)) - S) if c is not None and len(c) else (0.0, 0))
         for k, (v, _) in enumerate(medidas):
             cs[k].append(v)
-        if medidas[guia][0] >= 0.6:
-            lag += medidas[guia][1]
+        v, mueve = max(medidas, key=lambda m: m[0])
+        if v >= 0.6:
+            lag += mueve
+            if lugares is not None:
+                lugares.append((s, s + lag))
     return [float(np.percentile(c, 25)) if len(c) >= 10 else 0.0 for c in cs]
 
 
@@ -13260,8 +13742,10 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     if formato == "original" and (canales != "igual" or kbps is not None):
         raise ValueError("El formato Original conserva los canales y el bitrate de cada pista.")
     log = []
+    empezar_copia_informe(es_path)
     def p(msg=""):
         print(msg, flush=True); log.append(msg)
+        anotar_copia_informe(msg)
 
     t_inicio = time.time()
     CRONO.clear()
@@ -13300,9 +13784,10 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         pre_s /= float(vel)
     v_en8 = vel if vel and vel != 1 else Fraction(1)        # a qué velocidad queda en8 (desfase_imagen_sonido)
     en_len = len(en8) / AR
-    st_es, st_guia, es8, avisos_pistas, otras, dur_es = elegir_pistas(es_path, en8, pista, guia, p, audios8,
-                                                                      idioma_iso(idioma_pista(st_en)), objetivo,
-                                                                      con_envolvente)
+    st_es, st_guia, es8, avisos_pistas, otras, dur_es, guia_env = elegir_pistas(
+        es_path, en8, pista, guia, p, audios8, idioma_iso(idioma_pista(st_en)), objetivo, con_envolvente)
+    # (con_envolvente: con qué se mide la guía o, sin ella, el doblaje; tono_corregido: el castellano frente al original)
+    tono_corregido, con_envolvente = con_envolvente, con_envolvente or guia_env
     # con guía, la pista doblada y las demás dobladas en mono a AR (ya leídas): para contrastarlas con el original
     # (contrastar_doblada), que no se da por hecho que vayan a la par de la guía
     mono8 = {}
@@ -13740,6 +14225,9 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     L_base, cortes_base = list(L), list(cortes)             # (las demás pistas dobladas se contrastan desde lo medido)
     ref_contraste, estricto = "la guía", False
     avisos_contraste = []
+    de_otro_sitio = None    # los trozos que no encajan donde están y sí en otro sitio, sin mover (repasar_trozos)
+    sy_montado = None       # las señales del original para comprobar el castellano montado (senales_montado)
+    juntados = 0            # cortes de menos por la tolerancia (juntar_trozos_cerca)
     movidas_voz = []        # trozos colocados con las voces (contrastar_voces), en s del doblaje
 
     def dame_db():
@@ -13756,7 +14244,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         retrasa unos ms, y la guía se ha colocado contra el remuestreado: se descuenta (sin_retardo). Deja en y_golpes
         el remuestreado."""
         nonlocal y_golpes
-        y = cargar_sin_tono(en_path, st_en, AR, vel) if con_envolvente else None
+        y = cargar_sin_tono(en_path, st_en, AR, vel) if tono_corregido else None
         y_res = en8.mean(1).astype(np.float32)
         if vel != v_en8:
             y_res = acelerar(y_res, vel / v_en8)
@@ -13766,7 +14254,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     if st_es["index"] in mono8 and not video and curva is None:
         t_c = time.time()
         y8, x_contraste = original_contraste(), mono8[st_es["index"]]
-        L, cortes, contraste = contrastar_doblada(x_contraste, y8, L, cortes, dur_es, dame_db, con_envolvente,
+        L, cortes, contraste = contrastar_doblada(x_contraste, y8, L, cortes, dur_es, dame_db, tono_corregido,
                                                   y_golpes=y_golpes)
         for linea in texto_contraste(contraste):
             p(linea)
@@ -13877,7 +14365,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
                                         f"{cuanto} s respecto a la imagen; conviene escucharlo")
             L_base, cortes_base = list(L), list(cortes)
             ref_contraste, estricto = "su imagen", True
-            L, cortes, contraste = contrastar_doblada(x_contraste, y8, L, cortes, dur_es, dame_db, con_envolvente,
+            L, cortes, contraste = contrastar_doblada(x_contraste, y8, L, cortes, dur_es, dame_db, tono_corregido,
                                                       estricto=True, y_golpes=y_golpes)
             for linea in texto_contraste(contraste, ref="su imagen"):
                 p(linea)
@@ -13943,12 +14431,30 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
                                         "corregido, conviene comprobarlo")
             CRONO["contraste"] = time.time() - t_c
         voz_c = None
-    # lo que, montado, sigue fuera de su sitio en un trecho corto (repasar_trechos)
+    # lo que, montado, es de otro sitio del original (repasar_trozos) o sigue fuera del suyo en un trecho corto
+    # (repasar_trechos)
     if contraste is not None and contraste["estado"] != "sin_medida" and y_golpes is not None and curva is None:
         t_c = time.time()
-        L, cortes, lineas_rep = repasar_trechos(x_contraste, y_golpes, L, cortes, dur_es, en_len, dame_db())
+        L, cortes, lineas_rep, movidos, de_otro_sitio = repasar_trozos(x_contraste, y_golpes, L, cortes, dur_es, en_len, dame_db())
         for linea in lineas_rep:
             p(linea)
+        for a_, b_, d in movidos:
+            cuanto = f"{abs(d):.1f}".replace(".", ",")
+            avisos_contraste.append(f"{mmss(a_)}-{mmss(b_)}: el castellano iba {cuanto} s "
+                                    f"{'adelantado' if d > 0 else 'tarde'} dentro del doblaje (descolocado, no es otra "
+                                    "mezcla) y se ha llevado a su sitio; conviene escucharlo")
+        sy_montado = senales_montado(y_golpes)
+        L, cortes, lineas_rep = quitar_rachas(x_contraste, sy_montado, L, cortes, dur_es)
+        for linea in lineas_rep:
+            p(linea)
+        L, cortes, lineas_rep = repasar_trechos(x_contraste, y_golpes, L, cortes, dur_es, en_len, dame_db(), sy_montado)
+        for linea in lineas_rep:
+            p(linea)
+        if contraste["estado"] == "corregido":
+            L, cortes, juntados = quitar_cortes_de_mas(x_contraste, sy_montado, L, cortes, dur_es, en_len)
+            if juntados:
+                p(f"Menos cortes: {juntados} de los {len(cortes) + juntados} eran por diferencias que no se notan; esos trozos van "
+                  f"juntos, ninguno a más de {TOLERANCIA_TROZOS * 1000:.0f} ms de su sitio")
         CRONO["contraste"] = CRONO.get("contraste", 0.0) + time.time() - t_c
     if correcciones:        # a mano, sobre lo medido (leer_correcciones); los cortes nuevos, en un silencio
         if db is None:
@@ -14213,8 +14719,11 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     montado, x_mont = None, x_contraste if x_contraste is not None else (None if video else x_sin_guia)
     if x_mont is not None and y_golpes is not None and curva is None:
         t_c = time.time()
-        montado = comprobar_montado(montar(x_mont.reshape(-1, 1), AR, 0.0, L, cortes, en_len, 0)[0][:, 0], y_golpes,
-                                    excl_rellenos)
+        z_mont = montar(x_mont.reshape(-1, 1), AR, 0.0, L, cortes, en_len, 0)[0][:, 0]
+        montado = comprobar_montado(z_mont, sy_montado or y_golpes, excl_rellenos)
+        if de_otro_sitio is None:       # (si no se ha mirado ya antes de montar)
+            de_otro_sitio = buscar_trozos(z_mont, y_golpes, excl_rellenos)
+        z_mont = None
         CRONO["contraste"] = CRONO.get("contraste", 0.0) + time.time() - t_c
     x_mont = None
     # voz contra voz en todo el resultado: donde el original habla y el castellano calla, y al revés (comprobar_voces).
@@ -14307,17 +14816,18 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     for i, (n, med) in enumerate(v["por_seg"]):
         if med is not None and n >= 3 and abs(med) > residuo_max:
             avisos.append(f"tramo {i + 1} ({mmss(lugar_v[i][0])}-{mmss(lugar_v[i][1])}): desfase residual {med:+.0f} ms")
+    # (con los trozos juntados, cada uno puede quedar a TOLERANCIA_TROZOS: no se avisa de lo que se ha dejado a propósito)
+    residuo_c = max(residuo_max, TOLERANCIA_TROZOS * 1000 + 10) if juntados else residuo_max
     residuos = []           # (desde, hasta, ms) ya avisados por tramos, para no repetirlos (comprobar_montado)
-    for i_c, ((n, med), (a0, a1)) in enumerate(zip(vc["por_seg"] if vc else [], vc["coloc"] if vc else [])):
-        # (positivo: en el original suena más tarde, así que el castellano va adelantado; lo que ha colocado la imagen
-        # porque el sonido medía poco, no: eso mismo es lo que dice aquí, y ya tiene su aviso)
-        centro_c = (a0 + a1) / 2 - L[i_c] if i_c < len(L) else None
-        if centro_c is not None and any(f0 <= centro_c <= f1 for f0, f1 in fijos_img):
+    for a0, a1, med, n, seguro in residuos_por_tramos(vc, L, montado, residuo_c, fijos_img) if vc else []:
+        como = f"{abs(med):.0f} ms {'adelantado' if med > 0 else 'tarde'}"
+        if not seguro:
+            p(f"  {mmss(a0)}-{mmss(a1)}: {n} ventanas dicen que el castellano va {como}, pero son pocas y la comprobación "
+              "de todo lo montado no lo ve: no se avisa")
             continue
-        if med is not None and n >= 3 and abs(med) > residuo_max:
-            avisos.append(f"{mmss(a0)}-{mmss(a1)}: el castellano queda {abs(med):.0f} ms "
-                          f"{'adelantado' if med > 0 else 'tarde'} del original (desfase residual, contrastado con él)")
-            residuos.append((a0, a1, med))
+        avisos.append(f"{mmss(a0)}-{mmss(a1)}: el castellano queda {como} del original (desfase residual, contrastado con "
+                      "él)")
+        residuos.append((a0, a1, med))
     # trechos que tras el montaje no encajan en su sitio pero sí más lejos (la guía o el propio doblaje, como se haya
     # medido; y el castellano, si se ha contrastado)
     if montado is not None:
@@ -14326,8 +14836,12 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
             p("Comprobación del castellano montado: comparte demasiado poco sonido con el original para comprobarlo "
               f"({cuanto_m})")
         elif not montado["trechos"]:
-            p(f"Comprobación del castellano montado: en su sitio en todo lo que se puede medir ({cuanto_m}, "
-              f"{montado['n']} ventanas)")
+            # (con algún tramo por revisar, no se dice que todo está en su sitio: el Hulk 2x12 lo decía a la vez que avisaba
+            # de 169 y 240 ms; 1.4.39)
+            quedan = len(residuos) + len(de_otro_sitio or ())
+            p("Comprobación del castellano montado: en su sitio en "
+              + (f"lo que se puede medir salvo {quedan} trecho(s), en los avisos" if quedan else
+                 "todo lo que se puede medir") + f" ({cuanto_m}, {montado['n']} ventanas)")
         else:
             p(f"Comprobación del castellano montado: {len(montado['trechos'])} trecho(s) fuera de su sitio ({cuanto_m}, "
               f"{montado['n']} ventanas):")
@@ -14337,6 +14851,15 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
             if not any(min(a1, b1) - max(a0, b0) >= 0.8 * (a1 - a0) and d * m > 0 for b0, b1, m in residuos):
                 avisos.append(f"{mmss(a0)}-{mmss(a1)}: el castellano queda {abs(d):.0f} ms "
                               f"{'adelantado' if d > 0 else 'tarde'} del original (desfase residual, contrastado con él)")
+        if montado["sin_medida"]:
+            p("  sin sonido en común para comprobarlo: " + ", ".join(f"{mmss(a0)}-{mmss(a1)}"
+                                                                      for a0, a1 in montado["sin_medida"]))
+    for a0, a1, d, n in de_otro_sitio or ():
+        # (negativo: en el original suena antes, así que el castellano va tarde)
+        p(f"Trozo de otro sitio: {mmss(a0)}-{mmss(a1)} del resultado encaja {abs(d):.2f} s "
+          f"{'después' if d > 0 else 'antes'} ({n} ventanas seguidas) y no se ha movido")
+        avisos.append(f"{mmss(a0)}-{mmss(a1)}: el castellano queda {abs(d) * 1000:.0f} ms "
+                      f"{'adelantado' if d > 0 else 'tarde'} del original (desfase residual, contrastado con él)")
     avisos += avisos_descolocados(v.get("descolocados", []), "de la guía" if st_guia else "del doblaje")
     avisos += avisos_descolocados(vc.get("descolocados", []) if vc else [])
     avisos += avisos_empalmes(v.get("empalmes", []), "de la guía" if st_guia else "del doblaje")
@@ -14424,7 +14947,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
                     x_s = np.concatenate([np.zeros(d_n, np.float32), x_s]) if d_n > 0 else x_s[-d_n:]
                     db_s = niveles_db(x_s.reshape(-1, 1), AR)
                     L_s, cortes_s, inf_s = contrastar_doblada(x_s, y8, L_base, cortes_base, dur_es, lambda: db_s,
-                                                              con_envolvente, estricto, y_golpes)
+                                                              tono_corregido, estricto, y_golpes)
                     for linea in texto_contraste(inf_s, f"de la pista {describir_pista(s)}", ref_contraste):
                         p(linea)
                     for a_ in avisos_dudas(inf_s, f"de la pista {describir_pista(s)}") + \
@@ -15478,6 +16001,8 @@ def main():
                 escritos.add(informe)
             with open(informe, "a", encoding="utf-8") as f:
                 f.write("".join(x + "\n" for x in lineas))
+            for x in lineas:
+                anotar_copia_informe(x)
 
     def subtitulos_aparte(es_path, salida):
         """Audio ya sincronizado: los subtítulos del doblaje que falten (y, si no trae, los forzados con OCR)
@@ -15568,7 +16093,11 @@ def main():
             aqui = [f for f in traceback.extract_tb(e.__traceback__) if f.filename == os.path.abspath(__file__)]
             donde = f"  [{aqui[-1].name}, línea {aqui[-1].lineno}]" if aqui and not isinstance(e, RuntimeError) else ""
             print(f"ERROR: {e}{donde}"); resumen.append((es_path, f"ERROR: {e}"))
-            print(f"Tiempo hasta el error: {texto_tiempo(time.time() - t_trabajo)}")
+            tiempo = f"Tiempo hasta el error: {texto_tiempo(time.time() - t_trabajo)}"
+            print(tiempo)
+            anotar_copia_informe(f"ERROR: {e}{donde}")
+            anotar_copia_informe(tiempo)
+        _COPIA_INFORME[0] = None
     if len(trabajos) > 1:
         print("\n" + "=" * 78 + "\nResumen:")
         for f, r in resumen:

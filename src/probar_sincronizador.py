@@ -12,8 +12,9 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.38'
+VERSION = '1.4.39'
 AQUI = os.path.dirname(os.path.abspath(__file__))
+os.environ["SYNC_MASTER_INFORMES"] = ""       # (las pruebas no dejan copias de sus informes)
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
 BASE = "TVE 1 (Continuidad).mp4"            # 3:41, 640x480, 25 fps
@@ -3043,6 +3044,39 @@ def pruebas_sueltas(carpeta=CARPETA):
         sd.pistas_audio = viejo_pistas
     out.append(("guia_poco_parecida", "la versión original es la guía aunque se parezca poco (otro máster): con idioma, "
                                       "o sin él por sus diálogos; dos doblajes con la música en común no", fallos))
+    # (1.4.39; El increíble Hulk 2x07 y 2x06: el inglés del AVI con la onda al revés, y uno con la onda estropeada al que se le
+    # quitaba el sitio la pista castellana, que llevaba su misma música) con los mismos sonidos: la versión original se
+    # reconoce por sus diálogos aunque su onda vaya al revés o baile (±4 ms, como una cinta), se endereza, y si no se puede se
+    # mide con la envolvente; con las etiquetas de idioma cambiadas, también
+    fallos = []
+    try:
+        t_p = np.arange(N_p) / AR
+        baila_p = np.interp(t_p + 0.004 * np.sin(2 * np.pi * 0.7 * t_p), t_p, orig_p).astype(np.float32)
+        musica_p = 4 * fondo_o + voz_p()
+        for nombre_p, idiomas_p, audios_p, env_p in (
+                ("al revés", ("spa", "eng"), (dob_otro, -orig_p), False), ("baila", ("spa", "eng"), (dob_otro, baila_p), True),
+                ("sin idioma, al revés", ("", ""), (musica_p, -orig_p), False),
+                ("sin idioma, baila", ("", ""), (musica_p, baila_p), True),
+                ("etiquetas cambiadas", ("eng", "spa"), (musica_p, -orig_p), False)):
+            sd.pistas_audio = lambda ruta, i=idiomas_p: [pista_p(1, i[0]), pista_p(2, i[1])]
+            msgs_p = []
+            r = sd.elegir_pistas("doblaje.mkv", estereo(orig_p), None, None, msgs_p.append, [estereo(a) for a in audios_p],
+                                 "eng", "spa")
+            if r[0]["_n"] != 1 or r[1] is None or r[1]["_n"] != 2 or r[4]:
+                fallos.append(f"{nombre_p}: sincroniza {r[0]['_n']}, guía {r[1]['_n'] if r[1] else None} ({' / '.join(msgs_p)})")
+            elif r[6] != env_p or (not env_p and float(np.corrcoef(r[2].sum(1), orig_p)[0, 1]) < 0.9):
+                fallos.append(f"{nombre_p}: se mide {'con la envolvente' if r[6] else 'con la onda'} sin enderezar "
+                              f"({' / '.join(msgs_p)})")
+        al_reves = sd.onda_al_reves(np.tile(-orig_p, 3), np.tile(orig_p, 3))
+        if al_reves is None or al_reves[1] < 0.9 or sd.onda_al_reves(np.tile(orig_p, 3), np.tile(orig_p, 3)) is not None \
+                or sd.onda_al_reves(np.tile(dob_otro, 3), np.tile(orig_p, 3)) is not None:
+            fallos.append(f"onda_al_reves: {al_reves} con la onda al revés, o dice que lo está una que no")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    finally:
+        sd.pistas_audio = viejo_pistas
+    out.append(("guia_onda_rota", "la versión original del archivo sirve de guía aunque su onda vaya al revés o baile: se "
+                "reconoce por sus diálogos y se endereza, o se mide con su envolvente", fallos))
     # (1.4.30; El increíble Hulk 3x07: la cabecera castellana iba 0,68 s tarde de su inglés dentro del AVI, más de lo que
     # busca el contraste, ±0,6 s; se quedaba con un pico de su música y los 0,68 s se oían dos veces) contrastar_doblada
     # con sonido fabricado (300 s, música con ritmo: golpes cada 0,5 s y un tono que cambia cada compás): la doblada como
@@ -3457,6 +3491,190 @@ def pruebas_sueltas(carpeta=CARPETA):
         fallos.append(f"revienta ({type(e).__name__}: {e})")
     out.append(("repasar_trechos", "un trecho corto que, montado, sigue fuera de su sitio se corrige (o se mueve el corte que "
                 "estaba mal); lo que está bien no se toca", fallos))
+    # (1.4.39; El increíble Hulk 2x12: 12 s con el castellano 0,33 s tarde, que el usuario oía mal, y solo tres ventanas
+    # medidas; no se avisaba) las tres señales de la comprobación del castellano montado: 8 s a 330 ms con las tres muy
+    # parecidas se dicen, y repasar_trechos los corrige; lo mismo con la mitad del sonido distinto (como en 37:05 del mismo
+    # episodio, que el usuario oye bien), no
+    fallos = []
+    try:
+        x_s, y_s = castellano_suelto(0.0, 7)
+        y_s = np.concatenate([y_s[:150 * sd.AR], y_s[int(150.2 * sd.AR):], np.zeros(int(0.2 * sd.AR), np.float32)])
+
+        def trecho_s(dura, mezcla):
+            z_s, w_s, rng_s, n_s, a_s = x_s.copy(), y_s.copy(), np.random.default_rng(3), 20 * sd.AR, 78 * sd.AR
+            suave = lambda r: np.repeat(np.convolve(r.uniform(0, 1, 2000) ** 3, np.ones(8) / 8, "same"), n_s // 2000)
+            for banda_s in ((60, 250), (400, 3000)):
+                sos_s = sd.butter(4, banda_s, btype="band", fs=sd.AR, output="sos")
+                comun = suave(rng_s)
+                for q_s, parte, r in ((w_s, 0.0, 1), (z_s, mezcla, 2)):
+                    propia = suave(np.random.default_rng(r + banda_s[0]))
+                    son = sd.sosfiltfilt(sos_s, rng_s.standard_normal(n_s)) * (comun * (1 - parte) + propia * parte)
+                    q_s[a_s:a_s + n_s] = son + (q_s[a_s:a_s + n_s] if banda_s[0] > 100 else 0.0)
+            d_s, p_s, q0_s = int(0.33 * sd.AR), 84 * sd.AR, (84 + dura) * sd.AR
+            z_s[p_s:q0_s] = z_s[p_s - d_s:q0_s - d_s].copy()
+            return z_s, w_s
+        z_s, w_s = trecho_s(8, 0.0)
+        dice_s = sd.comprobar_montado(z_s, w_s)["trechos"]
+        if len(dice_s) != 1 or abs(dice_s[0][2] + 330) > 15 or not 78 < dice_s[0][0] < 90:
+            fallos.append(f"8 s a 330 ms tarde, con las tres señales de acuerdo, dice {dice_s}")
+        nL, nc, lin_s = sd.repasar_trechos(z_s, w_s, [0.0], [], 300.0, 300.0, np.full(30000, -60.0))
+        ini_s, fin_s = sd.limites(nc, nL, 300.0)
+        for t, esp_s in ((60.0, 0.0), (88.0, -0.33), (120.0, 0.0)):
+            va_s = next(l_ for l_, a_, b_ in zip(nL, ini_s, fin_s) if a_ <= t < b_)
+            if abs(va_s - esp_s) > 0.03:
+                fallos.append(f"corregido, en {t:.0f} s va a {va_s * 1000:+.0f} ms (se esperaba {esp_s * 1000:+.0f}; {lin_s})")
+        dice_s = sd.comprobar_montado(*trecho_s(8, 0.35))["trechos"]
+        if dice_s:
+            fallos.append(f"con las señales a medias dice {dice_s}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("montado_tres_senales", "un trecho de pocos segundos fuera de su sitio se ve si las subidas, los graves y la "
+                "voz dicen lo mismo, y se corrige; con las señales a medias no se toca", fallos))
+    # (1.4.39; El increíble Hulk 2x13: la pista castellana traía 7,3 s de silencio digital metidos y el minuto siguiente iba 7 s
+    # tarde; la comprobación decía «en su sitio en todo lo que se puede medir») el mismo castellano con 7,3 s de silencio en
+    # el 100 y a la par otra vez desde el 167,3: lo de en medio se lleva a su sitio. Sin nada metido, o con una música que se
+    # repite cada 12 s, no se toca nada
+    fallos = []
+    try:
+        x_z, y_z = castellano_suelto(0.0, 11)
+        y_z = np.concatenate([y_z[:150 * sd.AR], y_z[int(150.2 * sd.AR):], np.zeros(int(0.2 * sd.AR), np.float32)])
+        mete = int(7.3 * sd.AR)
+        roto_z = np.concatenate([x_z[:100 * sd.AR], np.zeros(mete, np.float32), x_z[100 * sd.AR:160 * sd.AR],
+                                 x_z[160 * sd.AR + mete:]])
+        repite = lambda v: np.concatenate([v[:60 * sd.AR], np.tile(v[60 * sd.AR:72 * sd.AR], 8), v[156 * sd.AR:]])
+        for nombre_z, x_, y_, toca_z in (("silencio metido", roto_z, y_z, True), ("sin nada metido", x_z, y_z, False),
+                                         ("música que se repite", repite(x_z), repite(y_z), False)):
+            db_z = sd.niveles_db(x_.reshape(-1, 1), sd.AR)
+            nL, nc, lin_z, mov_z, _ = sd.repasar_trozos(x_, y_, [0.0], [], 300.0, 300.0, db_z)
+            if bool(mov_z) != toca_z or len(nc) != (2 if toca_z else 0):
+                fallos.append(f"{nombre_z}: {len(nc)} cortes, {lin_z}")
+                continue
+            ini_z, fin_z = sd.limites(nc, nL, 300.0)
+            for t, esp_z in ((60.0, 0.0), (98.0, 0.0), (110.0, -7.3), (140.0, -7.3), (165.0, -7.3), (175.0, 0.0),
+                             (280.0, 0.0)) if toca_z else ():
+                va_z = next((l_ for l_, a_, b_ in zip(nL, ini_z, fin_z) if a_ <= t < b_), None)
+                if va_z is None or abs(va_z - esp_z) > 0.03:
+                    fallos.append(f"{nombre_z}: en {t:.0f} s va a {va_z} (se esperaba {esp_z:+.1f})")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("trozo_de_otro_sitio", "un trozo del castellano varios segundos fuera de su sitio (un silencio metido) se lleva a "
+                "donde encaja en todo el original; una música que se repite, no", fallos))
+    # (1.4.39; El increíble Hulk 2x14: seis trozos de 3-25 s en un minuto, a desfases que daba la guía y el castellano no)
+    # una racha de trozos cortos con el sonido seguido: un solo desfase, sin cortes; si el castellano salta de verdad, no
+    fallos = []
+    try:
+        x_r, y_r = castellano_suelto(0.0, 7)
+        y_r = np.concatenate([y_r[:150 * sd.AR], y_r[int(150.2 * sd.AR):], np.zeros(int(0.2 * sd.AR), np.float32)])
+        sy_r = sd.senales_montado(y_r)
+        corte_r = lambda c: dict(c=c, q0=c - 0.05, q1=c + 0.05, suelo=-60.0)
+        c_r, L_r = [40.0, 55.0, 72.0, 90.0, 104.0], [0.0, 0.5, -0.4, 0.3, -0.3, 0.0]
+        nL, nc, lin_r = sd.quitar_rachas(x_r, sy_r, L_r, [corte_r(c) for c in c_r], 300.0)
+        if len(lin_r) != 1 or len(nL) != 3 or abs(nL[1]) > 0.03 or nL[0] != 0.0 or nL[2] != 0.0:
+            fallos.append(f"racha que el castellano no da: {[round(float(l_), 3) for l_ in nL]}, {lin_r}")
+        ini_r = [0.0] + c_r
+        salta = np.zeros_like(x_r)
+        for a_, b_, l_ in zip(ini_r, c_r + [300.0], L_r):       # (el castellano, con esos saltos de verdad)
+            i0, i1, d_ = int(a_ * sd.AR), int(b_ * sd.AR), int(l_ * sd.AR)
+            salta[i0:i1] = x_r[np.clip(np.arange(i0, i1) + d_, 0, len(x_r) - 1)]
+        nL, nc, lin_r = sd.quitar_rachas(salta, sy_r, L_r, [corte_r(c) for c in c_r], 300.0)
+        if lin_r or nL != L_r:
+            fallos.append(f"racha de verdad: {[round(float(l_), 3) for l_ in nL]}, {lin_r}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("racha_de_cortes", "varios cortes seguidos de la guía que el castellano no da se quitan; los que da, se quedan",
+                fallos))
+    # (1.4.39; pedido del usuario: 20-30 cortes por episodio, casi la mitad por menos de 100 ms; nota 100 ms, y 50 no) los
+    # trozos seguidos que caben a ±45 ms (los largos, ±30) de un mismo desfase van juntos, sin que ninguno se aparte más; y si al juntarlos
+    # sale un trecho fuera de su sitio (uno que ya llevaba algo de error), se quedan como estaban
+    fallos = []
+    try:
+        corte_j = lambda c: dict(c=c, q0=c - 0.05, q1=c + 0.05, suelo=-60.0)
+        L_j = [0.0, 0.03, 0.08, 0.30, 0.34, 0.20, 0.34]
+        c_j = [corte_j(c) for c in (50.0, 90.0, 130.0, 170.0, 200.0, 200.2)]
+        nL, nc, menos_j = sd.juntar_trozos_cerca(L_j, c_j, 300.0)
+        if [c["c"] for c in nc] != [130.0] or menos_j != 5:
+            fallos.append(f"quedan los cortes {[c['c'] for c in nc]} ({menos_j} menos; se esperaba solo el 130)")
+        elif max(abs(nL[0] - l_) for l_ in L_j[:3]) > 0.0451 or max(abs(nL[1] - l_) for l_ in (0.30, 0.34)) > 0.0451:
+            fallos.append(f"alguno se aparta más de 45 ms: {nL}")
+        nL, nc, _ = sd.juntar_trozos_cerca([0.0, 0.06, 0.12, 0.18], [corte_j(c) for c in (50.0, 100.0, 150.0)], 300.0)
+        if len(nc) != 1 or max(abs(v_ - l_) for v_, l_ in zip((nL[0], nL[0], nL[1], nL[1]), (0.0, 0.06, 0.12, 0.18))) > 0.0451:
+            fallos.append(f"una escalera de 60 ms: {nL}, {[c['c'] for c in nc]}")
+        nL, nc, _ = sd.juntar_trozos_cerca([0.0, 0.08], [corte_j(150.0)], 300.0)
+        if len(nc) != 1:
+            fallos.append(f"dos trozos largos a 80 ms, juntos: {nL}")
+        x_j, _ = castellano_suelto(0.0, 7)
+        y_j = np.zeros_like(x_j)
+        for a_, b_, d_ in ((0.0, 150.0, 0.0), (150.0, 210.0, 0.05), (210.0, 235.0, 0.115), (235.0, 299.0, 0.05)):
+            y_j[int((a_ + d_) * sd.AR):int((b_ + d_) * sd.AR)] = x_j[int(a_ * sd.AR):int(b_ * sd.AR)]
+        for nombre_j, y_, esp_j in (("con un trecho que se iría a 90 ms", y_j, 1), ("sin él", None, 0)):
+            if y_ is None:
+                y_ = y_j.copy()
+                y_[int(209 * sd.AR):int(236 * sd.AR)] = x_j[int(208.95 * sd.AR):int(208.95 * sd.AR) + 27 * sd.AR]
+            nL, nc, _ = sd.quitar_cortes_de_mas(x_j, sd.senales_montado(y_), [0.0, 0.05], [corte_j(150.0)], 300.0, 300.0)
+            if len(nc) != esp_j:
+                fallos.append(f"{nombre_j}: {len(nc)} cortes, {nL}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("cortes_de_mas", "los cortes por diferencias que no se notan (±45 ms) se quitan, salvo si dejan algo fuera de su "
+                "sitio", fallos))
+    # (1.4.39; El increíble Hulk 2x12: tres ventanas decían 240 ms tarde en un tramo que el usuario oye perfecto, y salía en
+    # los avisos) los tramos que se apartan: con muchas ventanas es seguro; con pocas, solo si la comprobación de todo lo
+    # montado ve ahí lo mismo
+    fallos = []
+    try:
+        vc_v = dict(por_seg=[(20, 90.0), (3, -240.0), (3, -240.0), (2, 300.0), (30, 40.0)],
+                    coloc=[(0.0, 60.0), (60.0, 120.0), (120.0, 180.0), (180.0, 240.0), (240.0, 300.0)])
+        mont_v = dict(n=200, trechos=[(130.0, 150.0, -235.0, 5), (70.0, 80.0, 200.0, 4)])
+        dice_v = [(a_, seguro) for a_, _, _, _, seguro in sd.residuos_por_tramos(vc_v, [0.0] * 5, mont_v, 55.0)]
+        if dice_v != [(0.0, True), (60.0, False), (120.0, True)]:
+            fallos.append(f"dice {dice_v}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("residuo_pocas_ventanas", "un tramo que se aparta según tres ventanas solo se avisa si la comprobación de todo lo "
+                "montado lo confirma", fallos))
+    # (1.4.39; pedido del usuario) la copia del informe: cada montaje, la suya, también el que falla (programa de verdad, con dos
+    # archivos que no existen); y si no se puede escribir, o no se quiere, el programa sigue igual
+    fallos = []
+    tmp_i = tempfile.mkdtemp(prefix="pruebas_informes_")
+    antes_i = os.environ.get("SYNC_MASTER_INFORMES")
+    try:
+        carpeta_i = os.path.join(tmp_i, "Informes")
+        os.environ["SYNC_MASTER_INFORMES"] = carpeta_i
+        for _ in range(2):
+            sd.empezar_copia_informe(r"D:\vídeos\Serie: 1x01 ¿qué?.avi")
+            sd.anotar_copia_informe("una línea con ñ")
+            sd.anotar_copia_informe("otra")
+        hay = sorted(os.listdir(carpeta_i))
+        textos = [open(os.path.join(carpeta_i, f), encoding="utf-8").read() for f in hay]
+        if len(hay) != 2 or textos != ["una línea con ñ\notra\n"] * 2 or not all("1x01 ¿qué_" in f for f in hay):
+            fallos.append(f"dos montajes dejan {hay}: {textos}")
+        estorbo = os.path.join(tmp_i, "archivo")
+        open(estorbo, "w").close()
+        for valor in (os.path.join(estorbo, "dentro"), ""):
+            os.environ["SYNC_MASTER_INFORMES"] = valor
+            sd.empezar_copia_informe("a.avi")
+            sd.anotar_copia_informe("nada")
+            if sd._COPIA_INFORME[0] is not None:
+                fallos.append(f"con la carpeta «{valor}» cree que guarda en {sd._COPIA_INFORME[0]}")
+        for f in hay:
+            os.remove(os.path.join(carpeta_i, f))
+        r_i = subprocess.run([sys.executable, MOTOR, os.path.join(tmp_i, "no está.avi"), os.path.join(tmp_i, "tampoco.mkv"),
+                              "-o", os.path.join(tmp_i, "sale.mka")], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", cwd=tmp_i, env=dict(os.environ, SYNC_MASTER_INFORMES=carpeta_i))
+        hay = os.listdir(carpeta_i)
+        texto_i = open(os.path.join(carpeta_i, hay[0]), encoding="utf-8").read() if hay else ""
+        if len(hay) != 1 or "ERROR" not in texto_i:
+            fallos.append(f"un montaje que falla deja {hay}: {texto_i[-200:]} ({r_i.stderr[-200:]})")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    finally:
+        if antes_i is None:
+            os.environ.pop("SYNC_MASTER_INFORMES", None)
+        else:
+            os.environ["SYNC_MASTER_INFORMES"] = antes_i
+        shutil.rmtree(tmp_i, ignore_errors=True)
+    out.append(("copia_informe", "cada montaje deja una copia de su informe en la carpeta Informes, también si falla; no poder "
+                "escribirla no estropea nada", fallos))
     # (1.4.38; El increíble Hulk T2: la imagen de esos AVI va con la guía, no con el castellano, y devolvía a la guía lo que
     # el contraste medía con pocas ventanas) 600 s, cambios de plano cada 2,5 s, cuatro trozos firmes que el contraste ha
     # movido distinto (0, +0,25, -0,20, +0,10 s) y uno de 4 ventanas a +0,30: con la imagen en la guía, no se mueve; con la
