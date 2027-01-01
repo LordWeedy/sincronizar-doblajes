@@ -3,6 +3,7 @@ src/Sincronizar_Doblaje_ajustes.json
 src/.actualizador/
 src/.venv/
 src/ffmpeg/
+src/Informes/
 src/Sincronizar_Doblaje_compartir.zip
 __pycache__/
 *.pyc
