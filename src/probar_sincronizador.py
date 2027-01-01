@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.37'
+VERSION = '1.4.38'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
 CARPETA = os.environ.get("SYNC_MASTER_PRUEBAS") or None     # (la de los vídeos de prueba; o --carpeta)
@@ -3288,6 +3288,278 @@ def pruebas_sueltas(carpeta=CARPETA):
         fallos.append(f"revienta ({type(e).__name__}: {e})")
     out.append(("contraste_pico_en_el_borde", "en el contraste, una ventana con el máximo en el borde de la búsqueda no "
                 "cuenta como medida", fallos))
+    # (1.4.38; El increíble Hulk T2: con el tono corregido solo contrastaban los graves, que medían 2-7 ventanas por trozo)
+    # lo que comparten doblaje y original son golpes de 3 kHz (nada en los graves), cada uno con su ruido; el original,
+    # 0,2 s más tarde: con las subidas de energía se mide
+    fallos = []
+    try:
+        rng_s = np.random.default_rng(38)
+        n_s = int(120 * sd.AR)
+        golpes_s = np.zeros(n_s, np.float32)
+        t_g = np.arange(int(0.03 * sd.AR)) / sd.AR
+        for t0 in np.sort(rng_s.uniform(1.0, 118.0, 150)):
+            i0 = int(t0 * sd.AR)
+            golpes_s[i0:i0 + len(t_g)] += (0.5 * np.sin(2 * np.pi * 3000 * t_g)).astype(np.float32)
+        ruido = lambda: (0.02 * rng_s.standard_normal(n_s)).astype(np.float32)
+        retraso_s = int(0.2 * sd.AR)
+        x_s = golpes_s + ruido()
+        y_s = np.concatenate([np.zeros(retraso_s, np.float32), golpes_s[:-retraso_s]]) + ruido()
+        ventanas_s = [(float(t0), 0.0) for t0 in np.arange(5.0, 100.0, 5.0)]
+        _, pk_s, fz_s = sd.medir_contraste(sd.senales_contraste(x_s, y_s, True), ventanas_s)
+        buenas_s = (fz_s >= sd.CONTRASTE_FIABLE) & np.isfinite(pk_s)
+        if buenas_s.sum() < 0.8 * len(ventanas_s):
+            fallos.append(f"solo {int(buenas_s.sum())} de {len(ventanas_s)} ventanas buenas con el tono corregido (golpes "
+                          "de 3 kHz, sin graves)")
+        elif np.any(np.abs(pk_s[buenas_s] - 200.0) > 3):
+            fallos.append(f"mide {np.round(pk_s[buenas_s]).tolist()} ms (se esperaba +200)")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("contraste_subidas_energia", "con el tono corregido, el contraste mide también con las subidas de energía "
+                "de todo el sonido (golpes que no tienen graves)", fallos))
+    # (1.4.38; El increíble Hulk T2) un castellano a la par de la guía hasta el 150 s y 0,2 s adelantado desde ahí, que
+    # comparte con el original los golpes pero no la onda (otro tono y otro ruido). Comparando la onda no se mide nada (como
+    # en el 2x10 y el 2x13): hay que pasar a las envolventes. Y con cada golpe bailando unos ms (como en el 2x03), lo que
+    # dicen las ventanas apoya su trozo aunque no coincida a +-4 ms
+    def castellano_suelto(baile, semilla):
+        rng_c = np.random.default_rng(semilla)
+        n_c = int(300 * sd.AR)
+        t_c = np.arange(int(0.06 * sd.AR)) / sd.AR
+        x_c, y_c = (0.004 * rng_c.standard_normal(n_c) for _ in range(2))
+        for t0 in np.sort(rng_c.uniform(1.0, 297.0, 360)):
+            fuerte = rng_c.uniform(0.2, 0.6)
+            for senal, tono, donde in ((x_c, 120.0, t0 + rng_c.normal(0.0, baile)), (y_c, 97.0, t0 + 0.2 * (t0 >= 150.2))):
+                i0 = int(donde * sd.AR)
+                if 0 <= i0 < n_c - len(t_c):
+                    senal[i0:i0 + len(t_c)] += fuerte * np.exp(-t_c / 0.02) * np.sin(
+                        2 * np.pi * tono * t_c + rng_c.uniform(0, 6.28))
+        return x_c.astype(np.float32), y_c.astype(np.float32)
+    for nombre_c, que_c, baile_c, semilla_c, env_c in (
+            ("contraste_onda_a_envolventes", "si la onda del castellano no se parece a la del original (otro tono), el "
+             "contraste lo mide con las envolventes en vez de darlo por hecho", 0.0, 7, False),
+            ("contraste_apoyo_envolvente", "con envolventes, una ventana apoya su trozo aunque su pico baile unos ms (no se "
+             "queda en dudoso lo que dicen muchas)", 0.024, 23, True)):
+        fallos = []
+        try:
+            x_c, y_c = castellano_suelto(baile_c, semilla_c)
+            nL, nc, inf_c = sd.contrastar_doblada(x_c, y_c, [0.0], [], 300.0, lambda: np.full(30000, -60.0), env_c)
+            if inf_c["estado"] != "corregido":
+                fallos.append(f"el contraste dice «{inf_c['estado']}» ({inf_c['n']} ventanas buenas)")
+            else:
+                ini_c, fin_c = sd.limites(nc, nL, 300.0)
+                for t, esperado_c in ((80.0, 0.0), (230.0, 0.2)):
+                    va_c = next(l_ for l_, a_, b_ in zip(nL, ini_c, fin_c) if a_ <= t < b_)
+                    if abs(va_c - esperado_c) > 0.015:
+                        fallos.append(f"en {t:.0f} s va a {va_c * 1000:+.0f} ms (se esperaba {esperado_c * 1000:+.0f})")
+                apoyo_c = max(pt[3] for pt in inf_c["partes"] if pt[0] <= 230.0 <= pt[1])
+                if apoyo_c < sd.CONTRASTE_FIRME:
+                    fallos.append(f"el trozo desplazado se queda en dudoso ({apoyo_c} ventanas de apoyo)")
+        except Exception as e:
+            fallos.append(f"revienta ({type(e).__name__}: {e})")
+        out.append((nombre_c, que_c, fallos))
+    # (1.4.38; La pelu del señor Pan 3x02) con envolventes, 18 ms en todo el episodio es lo que baila la medida: va a la par y
+    # no se toca; 40 ms, sí
+    fallos = []
+    try:
+        x_p, y_p = castellano_suelto(0.0, 7)
+        x_p, y_p = x_p[:int(145 * sd.AR)], y_p[:int(148 * sd.AR)]
+        for ms_p, esp_p in ((18, "igual"), (40, "corregido")):
+            n_p = int(ms_p / 1000 * sd.AR)
+            _, _, inf_p = sd.contrastar_doblada(x_p, np.concatenate([np.zeros(n_p, np.float32), y_p]), [0.0], [], 145.0,
+                                                lambda: np.full(14500, -60.0), True)
+            if inf_p["estado"] != esp_p:
+                fallos.append(f"con {ms_p} ms en todo el episodio dice «{inf_p['estado']}» (se esperaba «{esp_p}»)")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("contraste_envolvente_minimo", "con envolventes no se corrige lo que baila la medida (menos de 25 ms)", fallos))
+    # (1.4.38; El increíble Hulk 2x07: 4 s a 0,44 s de su sitio) el castellano salta 0,9 s en el 90 y el tramo de la imagen (o de
+    # la guía) cambia en el 94: lo que va del 94 a la primera ventana ya está desplazado, no se deja como lo de antes
+    fallos = []
+    try:
+        for semilla_j, L_j in ((7, 0.0), (7, -0.1), (23, 0.0), (23, -0.1)):
+            x_j, y_j = (v_[:149 * sd.AR] for v_ in castellano_suelto(0.0, semilla_j))
+            x_j = np.concatenate([x_j[:90 * sd.AR], x_j[90 * sd.AR + int(0.9 * sd.AR):]])
+            db_j = np.full(14900, -60.0)
+            nL, nc, _ = sd.contrastar_doblada(x_j, y_j, [0.0, L_j], [sd.corte_exacto(db_j, 94.0)], len(x_j) / sd.AR,
+                                              lambda: db_j, True)
+            ini_j, fin_j = sd.limites(nc, nL, len(x_j) / sd.AR)
+            for t, esp_j in ((60.0, 0.0), (95.0, 0.9), (97.0, 0.9), (120.0, 0.9)):
+                va_j = next(l_ for l_, a_, b_ in zip(nL, ini_j, fin_j) if a_ <= t < b_)
+                if abs(va_j - esp_j) > 0.03:
+                    fallos.append(f"semilla {semilla_j}, tramo a {L_j:+.1f}: en {t:.0f} s va a {va_j:+.2f} (se esperaba {esp_j:+.2f})")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("contraste_lejos_borde", "lo que hay entre el corte de un tramo y la primera ventana de un trozo desplazado "
+                "va con él si los golpes lo dicen", fallos))
+    # (1.4.38; El increíble Hulk 2x13: el corte iba en el silencio más largo del hueco entre dos trozos, 55 s antes de
+    # tiempo) el mismo castellano, con su cambio en el 150 s y el silencio más largo a los 143: el corte va en el cambio. Y si
+    # no comparte nada con el original, el hueco se queda como estaba
+    fallos = []
+    try:
+        x_h, y_h = castellano_suelto(0.0, 7)
+        db_h = np.full(30000, -40.0)
+        db_h[14300:14400] = -90.0
+        _, nc, _ = sd.contrastar_doblada(x_h, y_h, [0.0], [], 300.0, lambda: db_h, True)
+        donde_h = [round(c["c"], 1) for c in nc]
+        if len(donde_h) != 1 or abs(donde_h[0] - 150.0) > 3.0:
+            fallos.append(f"el corte va en {donde_h} s (el cambio está en 150)")
+        ruido_h = np.random.default_rng(3).standard_normal(len(x_h)).astype(np.float32) * 0.1
+        a_h, b_h = sd.acotar_cambio(x_h, y_h, 60.0, 240.0, 0.0, 0.2)
+        if not (a_h <= 150.5 and b_h >= 149.5 and b_h - a_h <= 8.0):
+            fallos.append(f"entre 60 y 240 s lo acota a {a_h:.1f}-{b_h:.1f}")
+        a_h, b_h = sd.acotar_cambio(ruido_h, y_h, 60.0, 240.0, 0.0, 0.2)
+        if b_h - a_h < 20.0:
+            fallos.append(f"sin nada en común se fía de {a_h:.1f}-{b_h:.1f}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("contraste_acotar_cambio", "el corte entre dos trozos del contraste va donde el castellano cambia de verdad de "
+                "desfase, no en el silencio más largo del hueco", fallos))
+    # (1.4.38; El increíble Hulk 2x13: 4 minutos 0,4 s adelantados salían solo como «escúchalo») la comprobación del
+    # castellano montado: con la segunda mitad sin corregir (0,2 s adelantada) lo dice, con sus segundos; bien montado, no
+    # dice nada; y si no comparte nada con el original, que no se ha podido comprobar
+    fallos = []
+    try:
+        x_m, y_m = castellano_suelto(0.0, 7)
+        corte_m, hueco_m = int(150 * sd.AR), int(0.2 * sd.AR)
+        bien_m = np.concatenate([x_m[:corte_m], np.zeros(hueco_m, np.float32), x_m[corte_m:-hueco_m]])
+        mal_m = sd.comprobar_montado(x_m, y_m)["trechos"]
+        if len(mal_m) != 1 or abs(mal_m[0][2] - 200) > 15 or abs(mal_m[0][0] - 150) > 8 or mal_m[0][1] < 285:
+            fallos.append(f"con 150-300 s adelantado 200 ms dice {mal_m}")
+        r_m = sd.comprobar_montado(bien_m, y_m)
+        if r_m["trechos"] or r_m["minutos"] < r_m["de"]:
+            fallos.append(f"bien montado dice {r_m}")
+        r_m = sd.comprobar_montado(np.random.default_rng(5).standard_normal(len(y_m)).astype(np.float32) * 0.1, y_m)
+        if r_m["trechos"] or r_m["minutos"] >= sd.MONTADO_MINUTOS * r_m["de"]:
+            fallos.append(f"sin nada en común dice {r_m}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("comprobar_montado", "el castellano ya montado se comprueba entero frente al original: dice los trechos que "
+                "van fuera de su sitio y calla si está bien", fallos))
+    # (1.4.38; El increíble Hulk 2x05 y 2x13: trechos de 15-20 s mal dentro de un trozo bien colocado, que el contraste no ve
+    # con ventanas de 15 s) el mismo castellano con el corte 20 s antes de su sitio, o con 25 s al desfase del otro lado: se
+    # corrige; bien colocado, no se toca
+    fallos = []
+    try:
+        x_t, y_t = castellano_suelto(0.0, 7)
+        corte_t = lambda c: dict(c=c, q0=c - 0.05, q1=c + 0.05, suelo=-60.0)
+        db_t = np.full(30000, -60.0)
+        for nombre_t, L_t, c_t, toca_t in (("bien colocado", [0.0, 0.2], [150.0], False),
+                                           ("el corte 20 s antes", [0.0, 0.2], [130.0], True),
+                                           ("25 s al otro desfase", [0.0, 0.2, 0.0, 0.2], [150.0, 200.0, 225.0], True)):
+            nL, nc, lin_t = sd.repasar_trechos(x_t, y_t, list(L_t), [corte_t(c) for c in c_t], 300.0, len(y_t) / sd.AR, db_t)
+            ini_t, fin_t = sd.limites(nc, nL, 300.0)
+            for t, esp_t in ((60.0, 0.0), (140.0, 0.0), (160.0, 0.2), (212.0, 0.2), (280.0, 0.2)):
+                va_t = next(l_ for l_, a_, b_ in zip(nL, ini_t, fin_t) if a_ <= t < b_)
+                if abs(va_t - esp_t) > 0.03:
+                    fallos.append(f"{nombre_t}: en {t:.0f} s va a {va_t * 1000:+.0f} ms (se esperaba {esp_t * 1000:+.0f})")
+            if bool(lin_t) != toca_t or len(nc) != 1:
+                fallos.append(f"{nombre_t}: {len(nc)} cortes, {lin_t}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("repasar_trechos", "un trecho corto que, montado, sigue fuera de su sitio se corrige (o se mueve el corte que "
+                "estaba mal); lo que está bien no se toca", fallos))
+    # (1.4.38; El increíble Hulk T2: la imagen de esos AVI va con la guía, no con el castellano, y devolvía a la guía lo que
+    # el contraste medía con pocas ventanas) 600 s, cambios de plano cada 2,5 s, cuatro trozos firmes que el contraste ha
+    # movido distinto (0, +0,25, -0,20, +0,10 s) y uno de 4 ventanas a +0,30: con la imagen en la guía, no se mueve; con la
+    # imagen en el castellano (y ahí el castellano de verdad a +0,10), va donde ella
+    fallos = []
+    try:
+        d_g = [0.0, 0.25, -0.20, 0.30, 0.10, 0.0]
+        v_g = [15, 12, 20, 4, 14, 30]
+        cortes_g = [dict(c=c, q0=c - 0.1, q1=c + 0.1, suelo=-60.0) for c in (100.0, 200.0, 300.0, 400.0, 500.0)]
+        partes_g = [(100.0 * k, 100.0 * (k + 1), d_g[k], v_g[k], None) for k in range(6)]
+        tm_g = np.arange(1.0, 600.0, 2.5)
+        for nombre_g, imagen_g, esperado_g, fijos_esp_g in (
+                ("la imagen va con la guía", lambda k: 0.0, 1.30, 0),
+                ("la imagen no va a la par de ninguno (como en el 2x11)", lambda k: (0.0, 0.13, -0.30, 0.0, 0.0, 0.11)[k],
+                 1.30, 0),
+                ("la imagen va con el castellano", lambda k: 0.10 if k == 3 else d_g[k], 1.10, 1)):
+            te_g = tm_g + 1.0 + np.array([imagen_g(min(int(t // 100), 5)) for t in tm_g]) + 0.05
+            lineas_g = []
+            nL, nc, fijos_g, av_g = sd.arbitrar_con_imagen(
+                [1.0 + d for d in d_g], list(cortes_g), dict(estado="corregido", partes=partes_g, dudas=[]), 600.0,
+                (tm_g, np.ones(len(tm_g)), te_g, np.ones(len(tm_g))), lambda *a, **k: lineas_g.append(" ".join(map(str, a))))
+            ini_g, fin_g = sd.limites(nc, nL, 600.0)
+            nivel_g = next(l_ for l_, a_, b_ in zip(nL, ini_g, fin_g) if a_ <= 350.0 < b_)
+            if abs(nivel_g - esperado_g) > 0.003:
+                fallos.append(f"{nombre_g}: el trozo 300-400 s va a {nivel_g:.3f} (se esperaba {esperado_g:.3f})")
+            if len(fijos_g) != fijos_esp_g:
+                fallos.append(f"{nombre_g}: {len(fijos_g)} trozos colocados con la imagen (se esperaban {fijos_esp_g})")
+            if fijos_esp_g == 0 and not any("poca medida" in a for a in av_g):
+                fallos.append(f"{nombre_g}: sin el aviso de lo movido con poca medida ({av_g})")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("imagen_con_la_guia", "si la imagen del doblaje va con la guía, o no acierta en los trozos firmes, no mueve "
+                "lo que el contraste mide con pocas ventanas; si va con el castellano, sí", fallos))
+    # (1.4.38; El increíble Hulk 2x02: la imagen acertaba en los trozos firmes y aun así movió cuatro mal, de 90 a 470 ms)
+    # el castellano de castellano_suelto, 0-150 s a 0 y 150-300 a +0,2 s; el contraste lo tiene bien con 5 ventanas en
+    # 50-100 y 200-250 s, y la imagen los pone 0,2 s más allá: los golpes dicen que no. Con el contraste mal y la imagen
+    # bien, va donde ella
+    fallos = []
+    try:
+        x_a, y_a = castellano_suelto(0.0, 7)
+        tm_a = np.arange(1.0, 300.0, 2.5)
+        cortes_a = [dict(c=c, q0=c - 0.1, q1=c + 0.1, suelo=-60.0) for c in (50.0, 100.0, 150.0, 200.0, 250.0)]
+        bien_a = [0.0, 0.0, 0.0, 0.2, 0.2, 0.2]
+        for nombre_a, tiene_a, imagen_a, esp_a in (
+                ("la imagen se equivoca", bien_a, [0.0, -0.2, 0.0, 0.2, 0.4, 0.2], bien_a),
+                ("se equivoca el contraste", [0.0, -0.2, 0.0, 0.2, 0.4, 0.2], bien_a, bien_a)):
+            con_a = dict(estado="corregido", dudas=[], partes=[
+                (50.0 * k, 50.0 * (k + 1), tiene_a[k] + 0.05, 5 if k in (1, 4) else 20, None) for k in range(6)])
+            te_a = tm_a + np.array([imagen_a[min(int(t // 50), 5)] for t in tm_a])
+            nL, nc, _, _ = sd.arbitrar_con_imagen(list(tiene_a), list(cortes_a), con_a, 300.0,
+                                                  (tm_a, np.ones(len(tm_a)), te_a, np.ones(len(tm_a))),
+                                                  lambda *a, **k: None, (x_a, y_a))
+            ini_a, fin_a = sd.limites(nc, nL, 300.0)
+            for k in (1, 4):
+                va_a = next(l_ for l_, a_, b_ in zip(nL, ini_a, fin_a) if a_ <= 50.0 * k + 25 < b_)
+                if abs(va_a - esp_a[k]) > 0.01:
+                    fallos.append(f"{nombre_a}: el trozo {50 * k}-{50 * k + 50} s va a {va_a:+.3f} (se esperaba {esp_a[k]:+.3f})")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("imagen_o_golpes", "antes de mover un trozo a donde lo pone la imagen se mira con los golpes cuál de los dos "
+                "sitios encaja", fallos))
+    # (1.4.38; El increíble Hulk 2x14: un ffmpeg con «-hwaccel auto» se quedó colgado 67 min y el programa esperándolo)
+    # un «ffmpeg con GPU» que no saca nada: se cierra a los GPU_SIN_AVANCE s; y en la lectura por trozos se sigue con la CPU
+    import threading
+    fallos = []
+    limite_v, popen_v = sd.GPU_SIN_AVANCE, sd.subprocess.Popen
+    tmp_v = tempfile.mkdtemp(prefix="gpu_colgada_")
+    colgado_v = [sys.executable, "-c", "import time; time.sleep(60)"]
+    try:
+        sd.GPU_SIN_AVANCE = 1.5
+        res_v = {}
+        hilo_v = threading.Thread(target=lambda: res_v.update(r=sd.ffmpeg_de_lectura(colgado_v + ["-hwaccel", "auto"])),
+                                  daemon=True)
+        t_v = time.time()
+        hilo_v.start()
+        hilo_v.join(20)
+        if hilo_v.is_alive():
+            fallos.append("un ffmpeg con GPU que no saca nada deja el programa esperando (20 s y sigue)")
+        elif res_v["r"].returncode == 0 or time.time() - t_v > 10:
+            fallos.append(f"el ffmpeg colgado acaba con el código {res_v['r'].returncode} a los {time.time() - t_v:.1f} s")
+        video_v = os.path.join(tmp_v, "v.mkv")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:d=12", "-c:v",
+                        "ffv1", video_v], check=True, **sd.SIN_VENTANA)
+
+        def popen_colgado(cmd, *a, **k):     # (con GPU, el ffmpeg se cuelga; sin ella, el de verdad)
+            return popen_v(colgado_v if "-hwaccel" in cmd else cmd, *a, **k)
+        sd.subprocess.Popen = popen_colgado
+        res_v = {}
+        hilo_v = threading.Thread(target=lambda: res_v.update(fr=sd.fotogramas_en_trozos(
+            video_v, 0, "auto", lambda *a, **k: None, [(1.0, 11.0)])), daemon=True)
+        hilo_v.start()
+        hilo_v.join(30)
+        if hilo_v.is_alive():
+            fallos.append("la lectura por trozos se queda esperando al ffmpeg con GPU colgado")
+        elif len(res_v.get("fr", [])) < 200:
+            fallos.append(f"la lectura por trozos no sigue con la CPU ({len(res_v.get('fr', []))} fotogramas)")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    finally:
+        sd.GPU_SIN_AVANCE, sd.subprocess.Popen = limite_v, popen_v
+        shutil.rmtree(tmp_v, ignore_errors=True)
+    out.append(("gpu_colgada", "un ffmpeg que decodifica con la GPU y se queda colgado se cierra y se sigue con la CPU",
+                fallos))
     # (1.4.32; El increíble Hulk 3x09: ningún trozo del contraste llegaba a 8 ventanas, la imagen no se podía calibrar y
     # nada lo comprobaba ni lo avisaba) sin trozos firmes, la imagen se calibra con todas las ventanas buenas juntas; si
     # ni así, se avisa de lo movido con poca medida. Episodio fabricado de 600 s, cambios de plano cada 2,5 s y la imagen

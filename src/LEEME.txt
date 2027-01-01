@@ -528,6 +528,26 @@ Desde la 1.4.37:
   al lado"). Donde la imagen del doblaje va con su castellano, confirmaría a los dos; si los separa, es
   que no va con él: en esos AVI la imagen va con la versión original y no con el castellano, y movía
   unos 220 ms trozos que estaban bien.
+Desde la 1.4.38:
+- Cuando la onda del castellano no se parece a la del original (otro tono, otra mezcla), el contraste
+  se hace con dos medidas a la vez: los graves, como antes, y las subidas de energía de todo el sonido
+  (golpes, portazos, entradas de la música). Una ventana apoya su trozo si coincide con él a 20 ms (con
+  la onda siguen siendo 4): muchos trozos que salían con 2-7 ventanas las tienen de sobra.
+- Si al comparar la onda queda sin medir, o con pocas ventanas, un cuarto del episodio o más, se mide
+  también con esas dos señales, y valen ellas si dejan dudoso la mitad o menos.
+- Antes de que la imagen mueva nada, se mira en los trozos firmes si va con el castellano o con la versión
+  original que trae el doblaje. Si va con esta, o si falla en más de un tercio de ellos, no dice nada
+  del castellano: lo corregido con pocas ventanas se queda donde lo pone el sonido, y se avisa.
+  Y si la imagen sirve, antes de mover un trozo se mira con los golpes cuál de los dos sitios encaja:
+  solo manda ella donde el sonido no sabe decidir.
+- El corte entre dos trozos del contraste va donde el castellano cambia de desfase (se mira, en ventanas
+  de 6 s, con cuál de los dos encajan mejor los golpes), no en el silencio más largo del hueco.
+- Al acabar, todo el castellano montado se comprueba frente al original, trecho a trecho ("Comprobación
+  del castellano montado: ..."): dice cuántos minutos se han podido medir y qué trechos van fuera de su
+  sitio (80 ms o más), con sus minutos y sus milisegundos. Antes de montar, los que se apartan 100 ms o
+  más se corrigen solos ("Repaso del castellano montado: ..."), si al volver a medir quedan bien.
+- Si al leer el vídeo con la gráfica ffmpeg se queda 2 minutos sin avanzar, se cierra y se sigue con la
+  CPU (antes el programa se quedaba esperando sin fin).
 El aviso de que el castellano no iba a la par dice ahora lo que es: que el castellano y la versión
 original que trae el archivo no van a la par entre ellos (no que el castellano vaya mal con su
 imagen, que puede ir bien).

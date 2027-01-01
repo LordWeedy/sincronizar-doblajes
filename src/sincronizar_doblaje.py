@@ -88,7 +88,7 @@ butter, fftconvolve, resample_poly, sosfilt, sosfiltfilt = (
     _de_scipy("scipy.signal", n) for n in ("butter", "fftconvolve", "resample_poly", "sosfilt", "sosfiltfilt"))
 sp_fft = _ModuloScipy("scipy.fft")
 
-VERSION = '1.4.37'
+VERSION = '1.4.38'
 
 
 def _version_programa():
@@ -3756,24 +3756,87 @@ def clave_lectura(es_path, en_path, st_es, st_en, deco):
             float(st_es.get("start_time") or 0), float(st_en.get("start_time") or 0), deco)
 
 
+# Un ffmpeg que decodifica con la GPU puede quedarse colgado al arrancar: El increíble Hulk 2x14 (1.4.38), «-hwaccel
+# auto» con una RAW HEVC de 10 bits que la gráfica no descodifica, 67 min sin gastar CPU ni sacar nada y el programa
+# esperándolo sin fin (el usuario tuvo que pararlo). Si en GPU_SIN_AVANCE s no saca nada, se cierra y se sigue con la
+# CPU, como cuando la GPU falla
+GPU_SIN_AVANCE = 120.0       # s
+
+
+class VigiaGPU:
+    """Cierra proc si pasan GPU_SIN_AVANCE s sin latido() (sin que saque nada); colgado dice si lo ha cerrado."""
+
+    def __init__(self, proc, limite=None):
+        self.proc, self.limite = proc, GPU_SIN_AVANCE if limite is None else limite
+        self.ultimo, self.colgado = time.time(), False
+        self._fin = threading.Event()
+        threading.Thread(target=self._vigilar, daemon=True).start()
+
+    def latido(self):
+        self.ultimo = time.time()
+
+    def _vigilar(self):
+        while not self._fin.wait(0.5):
+            if self.proc.poll() is not None:
+                return
+            if time.time() - self.ultimo > self.limite:
+                self.colgado = True
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+                return
+
+    def parar(self):
+        self._fin.set()
+
+
+def _comunicar(proc, gpu):
+    """proc.communicate(); con gpu, vigilado (VigiaGPU): (salida, errores) en texto."""
+    if not gpu:
+        return proc.communicate()
+    vigia, partes = VigiaGPU(proc), {"out": [], "err": []}
+
+    def leer(flujo, clave):
+        for trozo in iter(lambda: flujo.read(4096), ""):
+            partes[clave].append(trozo)
+            vigia.latido()
+    hilos = [threading.Thread(target=leer, args=(proc.stdout, "out"), daemon=True),
+             threading.Thread(target=leer, args=(proc.stderr, "err"), daemon=True)]
+    for h in hilos:
+        h.start()
+    proc.wait()
+    for h in hilos:
+        h.join(10)
+    vigia.parar()
+    err = "".join(partes["err"])
+    if vigia.colgado:
+        err += f"\nse ha quedado {vigia.limite:.0f} s sin avanzar con la GPU; se cierra"
+    return "".join(partes["out"]), err
+
+
 def ffmpeg_de_lectura(cmd, lectura=None):
-    """subprocess.run(cmd) con la salida en texto; con lectura (LecturaPrevia), con prioridad baja y cancelable."""
-    if lectura is None:
-        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **SIN_VENTANA)
-    if lectura.cancelada.is_set():
+    """subprocess.run(cmd) con la salida en texto; con lectura (LecturaPrevia), con prioridad baja y cancelable. Si
+    decodifica con la GPU (-hwaccel), vigilado: colgado, se cierra (VigiaGPU) y el código de salida no es 0."""
+    gpu = "-hwaccel" in cmd
+    if lectura is not None and lectura.cancelada.is_set():
         raise LecturaCancelada()
     extra = dict(SIN_VENTANA)
-    if os.name == "nt":
-        extra["creationflags"] = extra.get("creationflags", 0) | PRIORIDAD_BAJA
-    else:
-        extra["preexec_fn"] = lambda: os.nice(10)
+    if lectura is not None:
+        if os.name == "nt":
+            extra["creationflags"] = extra.get("creationflags", 0) | PRIORIDAD_BAJA
+        else:
+            extra["preexec_fn"] = lambda: os.nice(10)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                             errors="replace", **extra)
+    if lectura is None:
+        out, err = _comunicar(proc, gpu)
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
     lectura.procesos.add(proc)
     try:
         if lectura.cancelada.is_set():          # (si se ha parado justo mientras arrancaba)
             proc.kill()
-        out, err = proc.communicate()
+        out, err = _comunicar(proc, gpu)
     finally:
         lectura.procesos.discard(proc)
     if lectura.cancelada.is_set():
@@ -6862,6 +6925,10 @@ CONTRASTE_DUDA_SALTO = 0.040     # s: ...solo si el salto se notaría de caer en
 # únicas del episodio, hacían un trozo de 53 s «600 ms tarde» entre ventanas que decían +200; el castellano salía 0,83 s
 # adelantado y el usuario lo oyó
 CONTRASTE_BORDE = 0.04           # s
+# Comparando la onda, si queda sin medir o con pocas ventanas esta parte del episodio, se mide también con las envolventes
+# y valen ellas si dejan dudoso la mitad o menos (1.4.38; El increíble Hulk 2x10 y 2x13: la guía encaja por la onda, pero
+# el castellano lleva el tono corregido: 0 ventanas buenas en uno y 20 de 46 minutos dudosos en el otro)
+CONTRASTE_DUDOSO = 0.25
 
 
 def curvas_contraste(x, y, ventanas, largo=CONTRASTE_VENTANA[0], busca=CONTRASTE_BUSCA):
@@ -6923,6 +6990,27 @@ def envolvente_grave(x):
     return (e - uniform_filter1d(e, 2 * AR)).astype(np.float32)
 
 
+# Con el tono corregido solo se contrastaba con los graves (envolvente_grave), que miden poco: en los AVI de El increíble
+# Hulk T2 (1.4.38) muchos trozos se quedaban con 2-7 ventanas buenas, y lo que decidía era la imagen, que en esos AVI va
+# con la guía inglesa y no con el castellano (los dejaba 0,15-0,4 s descolocados). Las subidas de energía de todo el
+# sonido (golpes, portazos, motores, entradas de la música: solo cuándo sube, no cuánto suena) las comparten el doblaje
+# y el original aunque la mezcla, el tono y el idioma sean otros, y miden donde los graves no: en el Hulk 2x03,
+# 16:16-18:08, 25 ventanas claras frente a 2
+SUBIDAS_TRAMA = 0.005        # s de cada medida de energía
+SUBIDAS_SUAVE = 0.015        # s con que se suaviza lo que sube
+
+
+def subidas_energia(x):
+    """Las subidas de energía de x (mono a AR): log-energía en SUBIDAS_TRAMA, solo lo que sube respecto a la trama
+    anterior, suavizado y sin su media de ±1 s (como envolvente_grave, para que el parecido no salga por el nivel)."""
+    n = max(1, int(round(SUBIDAS_TRAMA * AR)))
+    e = np.log10(uniform_filter1d(np.square(np.asarray(x, np.float64)), n) + 1e-9)
+    s = np.zeros_like(e)
+    s[n:] = np.maximum(e[n:] - e[:-n], 0.0)
+    s = uniform_filter1d(s, max(1, int(round(SUBIDAS_SUAVE * AR))))
+    return (s - uniform_filter1d(s, 2 * AR)).astype(np.float32)
+
+
 def sin_retardo(y, ref):
     """y (el original acelerado sin cambiar el tono) sin el retardo que le ha añadido atempo respecto a ref (el mismo
     original remuestreado, con el que se ha colocado la guía): un doblaje fabricado con el tono corregido salía 10-12 ms
@@ -6938,19 +7026,99 @@ def sin_retardo(y, ref):
     return y[n:] if n > 0 else np.concatenate([np.zeros(-n, np.float32), y])
 
 
-def senales_contraste(x, y, envolvente=False):
+def senales_contraste(x, y, envolvente=False, y_golpes=None):
     """Los pares de señales (doblaje, original) con que se contrasta: la mezcla y los graves (< 250 Hz: la música y los
-    golpes, sin la voz); con envolvente (el tono corregido), la envolvente de los graves. Se filtran una vez y se miden
-    las ventanas que hagan falta (medir_contraste)."""
+    golpes, sin la voz); con envolvente (el tono corregido), la envolvente de los graves y las subidas de energía
+    (subidas_energia). Se filtran una vez y se miden las ventanas que hagan falta (medir_contraste). El primer par es el
+    que sirve para buscar saltos (salto_en). y_golpes: el original remuestreado, para las subidas: acelerarlo sin cambiar
+    el tono (atempo) emborrona los golpes (Hulk 2x02: 154 ventanas buenas; con el remuestreado, 211)."""
     if envolvente:
-        return [(envolvente_grave(x), envolvente_grave(y))]
+        return [(envolvente_grave(x), envolvente_grave(y)),
+                (subidas_energia(x), subidas_energia(y if y_golpes is None else y_golpes))]
     sos = butter(4, 250, btype="low", fs=AR, output="sos")
     return [(x, y), (sosfiltfilt(sos, x).astype(np.float32), sosfiltfilt(sos, y).astype(np.float32))]
 
 
-def medir_contraste(pares, ventanas, largo=CONTRASTE_VENTANA[0], busca=CONTRASTE_BUSCA):
+ENVOLVENTE_FS = 1000             # Hz con que se comparan las envolventes (no tienen nada por encima de ~100 Hz)
+ENVOLVENTE_APOYO = 20.0          # ms: con envolventes, las ventanas que dicen esto de un trozo lo apoyan. Con la onda son 4,
+                                 # pero el pico de una envolvente es ancho y baila 10-15 ms: en el Hulk 2x03, 15:56-18:26
+                                 # contaba 7 ventanas de apoyo (dudoso) cuando lo decían 14 de 14 de graves y 22 de 22 de
+                                 # golpes, y lo que se quedaba en «dudoso» lo movía la imagen
+ENVOLVENTE_MIN = 0.025           # s: como CONTRASTE_MIN, con envolventes (con 15 ms corregía 16 de La pelu del señor Pan 3x02,
+                                 # que iba a la par: es lo que baila la medida)
+ENVOLVENTE_ANCHO = 12.0          # ms: lo que se reparte alrededor de su pico lo que dice cada ventana (para el recorrido)
+
+
+def curvas_envolvente(x, y, ventanas, largo=CONTRASTE_VENTANA[0], busca=CONTRASTE_BUSCA):
+    """Como curvas_contraste, para envolventes: a ENVOLVENTE_FS y muchas ventanas de golpe (unas 10 veces más rápido)."""
+    m = AR // ENVOLVENTE_FS
+    a1, b1 = (np.asarray(v[:len(v) // m * m], np.float32).reshape(-1, m).mean(1) for v in (x, y))
+    W, B = int(largo * ENVOLVENTE_FS), int(round(busca * ENVOLVENTE_FS))
+    borde = int(CONTRASTE_BORDE * ENVOLVENTE_FS)
+    N = 1 << int(np.ceil(np.log2(W + 2 * B)))
+    curvas, picos = np.zeros((len(ventanas), 2 * B + 1), np.float32), np.full(len(ventanas), np.nan)
+    sitio = [(w, int(round(t0 * ENVOLVENTE_FS)), int(round((t0 + desf) * ENVOLVENTE_FS)) - B)
+             for w, (t0, desf) in enumerate(ventanas)]
+    sitio = [q for q in sitio if q[1] >= 0 and q[2] >= 0 and q[1] + W <= len(a1) and q[2] + W + 2 * B <= len(b1)]
+    energia = np.concatenate(([0.0], np.cumsum(b1.astype(np.float64) ** 2)))
+    for k in range(0, len(sitio), 64):
+        grupo = sitio[k:k + 64]
+        A = np.stack([a1[i:i + W] for _, i, _ in grupo]).astype(np.float64)
+        Y = np.stack([b1[o:o + W + 2 * B] for _, _, o in grupo]).astype(np.float64)
+        cc = np.fft.irfft(np.fft.rfft(Y, N, axis=1) * np.conj(np.fft.rfft(A, N, axis=1)), N, axis=1)[:, :2 * B + 1]
+        na = np.sqrt((A ** 2).sum(1))
+        for (w, _, o), c, n_a in zip(grupo, cc, na):
+            nb = np.sqrt(np.maximum(energia[o + W:o + W + 2 * B + 1] - energia[o:o + 2 * B + 1], 0.0))
+            if n_a < 1e-6 or nb.max() < 1e-6:
+                continue
+            c = c / (np.maximum(nb, 1e-3 * nb.max()) * n_a)
+            q = int(np.argmax(c))
+            if min(q, 2 * B - q) <= borde:
+                continue
+            den = c[q - 1] - 2 * c[q] + c[q + 1]
+            picos[w] = (q - B + (0.5 * (c[q - 1] - c[q + 1]) / den if den else 0.0)) * 1000 / ENVOLVENTE_FS
+            curvas[w] = c
+    return curvas, picos
+
+
+def medir_envolventes(pares, ventanas, largo=CONTRASTE_VENTANA[0], busca=CONTRASTE_BUSCA, sesgo=None):
+    """Las ventanas medidas con las envolventes (graves y subidas de energía), sin las ambiguas de cada una: (curva de lo
+    que dicen entre las dos [ventana, ms], pico de la que mejor mide en ms, su parecido, medidas [(picos, parecido)] de
+    cada señal, sesgo). sesgo: lo que las subidas se apartan de siempre de los graves (ms; los ataques se ven antes), que
+    se les descuenta; None: se mide con las ventanas que tienen las dos."""
+    medidas = []
+    for a, b in pares:
+        cu, pk = curvas_envolvente(a, b, ventanas, largo, busca)
+        fz = np.array([float(c.max()) if np.isfinite(k) and not ambigua(c) else 0.0 for c, k in zip(cu, pk)])
+        medidas.append([np.where(fz > 0, pk, np.nan), fz])
+    if sesgo is None:
+        sesgo = 0.0
+        if len(medidas) > 1:
+            (p0, f0), (p1, f1) = medidas[:2]
+            dos = (f0 >= CONTRASTE_FIABLE) & (f1 >= CONTRASTE_FIABLE)
+            dif = (p1 - p0)[dos]
+            dif = dif[np.abs(dif) < 40]
+            if len(dif) >= CONTRASTE_MIN_VENTANAS:
+                sesgo = float(np.median(dif))
+    for med in medidas[1:]:
+        med[0] = med[0] - sesgo
+    nb = int(round(busca * 1000))
+    ms = np.arange(-nb, nb + 1)
+    C = np.zeros((len(ventanas), 2 * nb + 1), np.float32)
+    for pk, fz in medidas:
+        for w in np.where(fz >= CONTRASTE_FLOJA)[0]:
+            C[w] += fz[w] * np.exp(-0.5 * ((ms - pk[w]) / ENVOLVENTE_ANCHO) ** 2)
+    F = np.stack([fz for _, fz in medidas])
+    mejor = F.argmax(axis=0)
+    picos = np.stack([pk for pk, _ in medidas])[mejor, np.arange(len(ventanas))]
+    return C, picos, F.max(axis=0), [tuple(m) for m in medidas], sesgo
+
+
+def medir_contraste(pares, ventanas, largo=CONTRASTE_VENTANA[0], busca=CONTRASTE_BUSCA, envolvente=False, sesgo=None):
     """Las ventanas medidas con cada par de senales_contraste, quitando las ambiguas de cada una. Devuelve (curva que vale
-    de cada ventana, su pico en ms, su parecido; 0 si no vale)."""
+    de cada ventana, su pico en ms, su parecido; 0 si no vale). Con envolvente, medir_envolventes."""
+    if envolvente:
+        return medir_envolventes(pares, ventanas, largo, busca, sesgo)[:3]
     senales = [curvas_contraste(a, b, ventanas, largo, busca) for a, b in pares]
     C = np.zeros_like(senales[0][0])
     picos, fuerza = np.full(len(ventanas), np.nan), np.zeros(len(ventanas))
@@ -7021,9 +7189,12 @@ def apartar_seguidas(trozos, picos, fuerza):
     return out
 
 
-def trozos_contraste(C, picos, fuerza):
+def trozos_contraste(C, picos, fuerza, medidas=None):
     """Trozos seguidos de ventanas con el mismo desplazamiento (recorrido_ms; los escalones de menos de CONTRASTE_JUNTAR
-    se juntan si el trozo sigue apretado): [dict(w0, w1, d en s, apoyo: ventanas buenas que lo dicen)]."""
+    se juntan si el trozo sigue apretado): [dict(w0, w1, d en s, apoyo: ventanas buenas que lo dicen)]. medidas (de
+    medir_envolventes): cada ventana apoya con la señal que más se acerque (sus picos se cambian por ese)."""
+    tol = 4.0 if medidas is None else ENVOLVENTE_APOYO
+    junto = 10.0 if medidas is None else ENVOLVENTE_APOYO
     nb = (C.shape[1] - 1) // 2
     E = C.astype(np.float64) - np.median(C, axis=1, keepdims=True)
     E[fuerza < CONTRASTE_FLOJA] = 0.0
@@ -7032,7 +7203,11 @@ def trozos_contraste(C, picos, fuerza):
     for w in range(1, len(camino) + 1):
         if w == len(camino) or camino[w] != camino[ini]:
             d = int(camino[ini])
-            apoyo = [j for j in range(ini, w) if fuerza[j] >= CONTRASTE_FIABLE and abs(picos[j] - d) <= 4]
+            for j in range(ini, w) if medidas else ():
+                validas = [(abs(pk[j] - d), pk[j], fz[j]) for pk, fz in medidas if fz[j] >= CONTRASTE_FIABLE]
+                if validas:
+                    _, picos[j], fuerza[j] = min(validas)
+            apoyo = [j for j in range(ini, w) if fuerza[j] >= CONTRASTE_FIABLE and abs(picos[j] - d) <= tol]
             trozos.append(dict(w0=ini, w1=w - 1, d=(float(np.median(picos[apoyo])) if apoyo else float(d)) / 1000,
                                apoyo=apoyo))
             ini = w
@@ -7047,7 +7222,7 @@ def trozos_contraste(C, picos, fuerza):
             if ap:
                 med = float(np.median(picos[ap]))
                 p10, p90 = np.percentile(picos[ap] - med, [10, 90])
-                if p10 < -10 or p90 > 10:
+                if p10 < -junto or p90 > junto:
                     continue
                 med /= 1000
             else:
@@ -7064,13 +7239,13 @@ CONTRASTE_LEJOS_MEJOR = 0.2      # lo que tiene que ganar lejos (±CONTRASTE_LEJ
 CONTRASTE_LEJOS_TROZO = 3        # ...en tantas ventanas seguidas, todas en el mismo desplazamiento (±20 ms)
 
 
-def trozos_lejos(pares, ventanas, fuerza, largo=CONTRASTE_VENTANA[0]):
+def trozos_lejos(pares, ventanas, fuerza, largo=CONTRASTE_VENTANA[0], envolvente=False, sesgo=None):
     """Trozos del castellano desplazados dentro del propio doblaje más de CONTRASTE_BUSCA (lo que se busca al contrastar):
     CONTRASTE_LEJOS_TROZO o más ventanas seguidas que, buscadas a ±CONTRASTE_LEJOS, encajan bien (CONTRASTE_LEJOS_ENCAJA)
     y claramente mejor que cerca (fuerza: lo de cerca, de medir_contraste), todas en el mismo desplazamiento. El
     increíble Hulk 3x07 (AVI de Telegram): la cabecera castellana iba 0,68 s tarde de su inglés; a ±0,6 s el contraste
     se quedaba con un pico de su música (que tiene ritmo) y los 0,68 s se oían dos veces. [(w0, w1, d en s, ventanas)]."""
-    _, pk, fz = medir_contraste(pares, ventanas, largo, CONTRASTE_LEJOS)
+    _, pk, fz = medir_contraste(pares, ventanas, largo, CONTRASTE_LEJOS, envolvente, sesgo)
     cand = [w for w in range(len(ventanas)) if fz[w] >= CONTRASTE_LEJOS_ENCAJA and abs(pk[w]) > CONTRASTE_BUSCA * 1000
             and fz[w] >= fuerza[w] + CONTRASTE_LEJOS_MEJOR]
     out, i = [], 0
@@ -7850,7 +8025,72 @@ def contrastar_golpes(x, y, L, cortes, dur, dame_db, protegidos=(), fs=AR, senal
     return nL, nc, movidas, nuevos
 
 
-def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto=False):
+# El cambio de desfase entre dos trozos del contraste se sabía entre dos ventanas buenas, a veces con minutos en medio, y
+# el corte iba en el silencio más largo de ese hueco: en El increíble Hulk 2x13 (1.4.38), 55 s antes de tiempo, y todo ese
+# trecho 315 ms tarde. En el hueco no hay ventanas de 15 s que midan un desfase, pero con los dos que pueden ser ya
+# conocidos basta ver, en ventanas cortas, con cuál encajan mejor las subidas de energía
+ACOTAR_HUECO = 3.0           # s: con un hueco menor no se acota
+ACOTAR_VENTANA = (6.0, 0.5)  # s de cada ventana y cada cuánto
+ACOTAR_DUDA = 1.0            # lo que puede perder otro punto frente al mejor (suma de parecidos) y seguir valiendo
+
+
+def golpes_entre_dos(x, y, lo, hi, La, Lb):
+    """Cuánto mejor encajan las subidas de energía de x (mono a AR) en y (el original remuestreado) con el desfase La que
+    con Lb, en ventanas de ACOTAR_VENTANA centradas de lo a hi (s del doblaje): [diferencia de parecidos de cada una]; 0
+    donde no encajan con ninguno de los dos."""
+    largo, paso = ACOTAR_VENTANA
+    m = AR // ENVOLVENTE_FS
+    W = int(largo * ENVOLVENTE_FS)
+    tol = int(min(25.0, abs(La - Lb) * 1000 / 3))
+    a0, a1 = max(0.0, lo - largo), min(len(x) / AR, hi + largo)
+    o0 = max(0.0, a0 + min(La, Lb) - 1.0)
+    trozo = lambda v, i, j: subidas_energia(v[int(i * AR):int(j * AR)])
+    X, Y = trozo(x, a0, a1), trozo(y, o0, min(len(y) / AR, a1 + max(La, Lb) + 1.0))
+    X, Y = (v[:len(v) // m * m].reshape(-1, m).mean(1).astype(np.float64) for v in (X, Y))
+    desfases = np.arange(-tol, tol + 1, 2)
+    centros = np.arange(lo, hi + 1e-6, paso)
+    gana = np.zeros(len(centros))
+    for k, c in enumerate(centros):
+        i = int(round((c - largo / 2 - a0) * ENVOLVENTE_FS))
+        if i < 0 or i + W > len(X):
+            continue
+        u = X[i:i + W]
+        nu = np.sqrt((u ** 2).sum())
+        r = []
+        for L_ in (La, Lb):
+            j = int(round((c - largo / 2 + L_ - o0) * ENVOLVENTE_FS))
+            if nu < 1e-6 or j - tol < 0 or j + tol + W > len(Y):
+                break
+            vs = [Y[j + d:j + d + W] for d in desfases]
+            r.append(max(float(u @ v_) / (nu * max(1e-6, float(np.sqrt((v_ ** 2).sum())))) for v_ in vs))
+        # (solo donde uno de los dos encaja de verdad: sin sonido en común, la suma de casualidades también tiene máximo)
+        if len(r) == 2 and max(r) >= CONTRASTE_FIABLE:
+            gana[k] = r[0] - r[1]
+    return gana
+
+
+def acotar_cambio(x, y, lo, hi, La, Lb):
+    """Dónde, entre lo y hi (s del doblaje), deja x (mono a AR) de ir con el desfase La respecto a y (el original
+    remuestreado) y pasa a ir con Lb: (desde, hasta), el hueco más estrecho que no se puede descartar; (lo, hi) si no
+    se sabe."""
+    paso = ACOTAR_VENTANA[1]
+    gana = golpes_entre_dos(x, y, lo, hi, La, Lb)
+    # el punto k (el cambio, justo antes del centro k) con más parecido en total: antes con La, después con Lb
+    suma = np.concatenate(([0.0], np.cumsum(gana)))
+    J = 2 * suma - suma[-1]
+    k = int(np.argmax(J))
+    valen = J >= J[k] - ACOTAR_DUDA
+    i = j = k
+    while i > 0 and valen[i - 1]:
+        i -= 1
+    while j < len(J) - 1 and valen[j + 1]:
+        j += 1
+    borde = lambda q: lo + (q - 0.5) * paso
+    desde, hasta = max(lo, borde(i) - 1.0), min(hi, borde(j) + 1.0)
+    return (desde, hasta) if hasta - desde >= 1.0 else (lo, hi)
+
+
+def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto=False, y_golpes=None):
     """La pista doblada x (mono a AR, tiempo del doblaje) frente al original y (mono a AR, como en ventanas_sonido) donde
     la ponen los tramos medidos (L, cortes: con la guía o con la imagen). Si algún trozo se aparta CONTRASTE_MIN o más,
     cada uno va con su desplazamiento: los cambios dentro de un tramo, con un corte en el silencio entre las ventanas de
@@ -7859,7 +8099,8 @@ def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto
     estricto (medido con la imagen: otra mezcla, menos que compartir): cada trozo necesita CONTRASTE_FIRME ventanas
     buenas, y un tramo sin medida se queda donde lo pone la imagen (no como el de al lado).
     Devuelve (L, cortes, informe): informe = dict(estado "corregido" | "igual" | "sin_medida", n ventanas buenas,
-    mediana en s, partes [(desde, hasta, desplazamiento en s, ventanas, nota)] en s del doblaje, nuevos cortes)."""
+    mediana en s, partes [(desde, hasta, desplazamiento en s, ventanas, nota)] en s del doblaje, nuevos cortes,
+    envolvente: si al final se ha medido con ellas). y_golpes: senales_contraste."""
     largo, paso = CONTRASTE_VENTANA
     ini, fin = limites(cortes, L, dur)
     ventanas, de_tramo = [], []
@@ -7867,23 +8108,41 @@ def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto
         for t0 in np.arange(s0 + 0.5, s1 - largo - 0.5, paso):
             ventanas.append((float(t0), L[i]))
             de_tramo.append(i)
-    pares = senales_contraste(x, y, envolvente)
+    if not ventanas:
+        return L, cortes, dict(estado="sin_medida", n=0, envolvente=envolvente)
+
+    def medir(env):
+        pares = senales_contraste(x, y, env, y_golpes)
+        medidas = sesgo = None
+        if env:
+            C, picos, fuerza, medidas, sesgo = medir_envolventes(pares, ventanas)
+        else:
+            C, picos, fuerza = medir_contraste(pares, ventanas)
+        n = int((fuerza >= CONTRASTE_FIABLE).sum())
+        trozos = trozos_contraste(C, picos, fuerza, medidas) if n >= CONTRASTE_MIN_VENTANAS else []
+        dudoso = (sum(t["w1"] - t["w0"] + 1 for t in trozos if len(t["apoyo"]) < CONTRASTE_FIRME
+                      and abs(t["d"]) >= CONTRASTE_MIN) / len(ventanas) if trozos else 1.0)
+        return pares, sesgo, picos, fuerza, n, trozos, dudoso
+
+    pares, sesgo, picos, fuerza, n, trozos, dudoso = medir(envolvente)
+    if not envolvente and dudoso >= CONTRASTE_DUDOSO:
+        otra = medir(True)
+        if otra[5] and otra[6] <= dudoso / 2:
+            # (si con la onda no se medía nada, lo que salga con pocas ventanas no mueve nada: se queda donde estaba)
+            estricto = estricto or not trozos
+            pares, sesgo, picos, fuerza, n, trozos, dudoso = otra
+            envolvente = True
+    if not trozos:
+        return L, cortes, dict(estado="sin_medida", n=n, envolvente=envolvente)
     # los tramos sin ventana entera (7-16 s), con una ventana a su medida
     cortos = {}
     for i, (s0, s1) in enumerate(zip(ini, fin)):
         if i not in de_tramo and s1 - s0 >= 7.0:
-            _, pk, fz = medir_contraste(pares, [(s0 + 0.5, L[i])], largo=s1 - s0 - 1.0)
+            _, pk, fz = medir_contraste(pares, [(s0 + 0.5, L[i])], s1 - s0 - 1.0, CONTRASTE_BUSCA, envolvente, sesgo)
             if fz[0] >= CONTRASTE_CORTO:
                 cortos[i] = float(pk[0]) / 1000
-    if not ventanas:
-        return L, cortes, dict(estado="sin_medida", n=0)
-    C, picos, fuerza = medir_contraste(pares, ventanas)
     buenas = fuerza >= CONTRASTE_FIABLE
-    n = int(buenas.sum())
-    if n < CONTRASTE_MIN_VENTANAS:
-        return L, cortes, dict(estado="sin_medida", n=n)
     mediana = float(np.median(picos[buenas])) / 1000
-    trozos = trozos_contraste(C, picos, fuerza)
     if estricto:
         # (lo medido con la imagen no se aparta de ella con menos de CONTRASTE_FIRME ventanas: con 3-7, en dos episodios
         # de El increíble Hulk medidos con la imagen, los trozos se iban 80-430 ms por picos falsos de la música; 1.4.31)
@@ -7892,16 +8151,16 @@ def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto
                 t["apoyo"] = []
     # trozos desplazados más de lo que se busca (CONTRASTE_BUSCA): la cabecera del Hulk 3x07, 0,68 s, se tomaba por un
     # pico falso de su música a ±0,6 s y se quedaba repetida
-    lejos = trozos_lejos(pares, ventanas, fuerza, largo)
+    lejos = trozos_lejos(pares, ventanas, fuerza, largo, envolvente, sesgo)
     if lejos:
         trozos = meter_lejos(trozos, lejos)
     pares_salto = [(a_, b_, 0, 0) for a_, b_ in pares[:1]] if lejos else None
     pares = None
     # dónde ha medido la onda (s del doblaje): lo que se mida después con las voces no lo toca (contrastar_voces)
     apoyos = sorted((ventanas[w][0], ventanas[w][0] + largo) for t in trozos for w in t["apoyo"])
-    if all(abs(t["d"]) < CONTRASTE_MIN or not t["apoyo"] for t in trozos) and \
-            all(abs(d) < CONTRASTE_MIN for d in cortos.values()):
-        return L, cortes, dict(estado="igual", n=n, mediana=mediana, apoyos=apoyos)
+    minimo = ENVOLVENTE_MIN if envolvente else CONTRASTE_MIN
+    if all(abs(t["d"]) < minimo or not t["apoyo"] for t in trozos) and all(abs(d) < minimo for d in cortos.values()):
+        return L, cortes, dict(estado="igual", n=n, mediana=mediana, apoyos=apoyos, envolvente=envolvente)
     de_ventana = np.zeros(len(ventanas), int)
     for j, t in enumerate(trozos):
         de_ventana[t["w0"]:t["w1"] + 1] = j
@@ -7966,7 +8225,11 @@ def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto
                 La, Lb = (L[i] + d_c, L[i] + trozos[jl]["d"]) if lado == 0 else (L[i] + trozos[jl]["d"], L[i] + d_c)
                 tj = salto_fino(pares_salto, salto_en(pares_salto, (a_ + b_) / 2, La, Lb, 0.0, (b_ - a_) / 2, 0.25, 0.02),
                                 La, Lb, 0.0)
-                if (tj - ini[i] if lado == 0 else fin[i] - tj) >= 0.5:
+                # (1.4.38; El increíble Hulk 2x07: los 4 s antes del salto iban ya con el trozo desplazado y se dejaban como el
+                # resto, 0,44 s fuera de su sitio: si los golpes encajan con él, no hay nada que dejar)
+                de_, a_b = (ini[i], tj) if lado == 0 else (tj, fin[i])
+                ya_va = float(golpes_entre_dos(x, y if y_golpes is None else y_golpes, de_, a_b, La, Lb).sum())
+                if a_b - de_ >= 0.5 and (ya_va if lado == 0 else -ya_va) >= -ACOTAR_DUDA / 2:
                     d_borde[nombre], t_borde[nombre] = d_c, tj
             if "cerca" in d_borde:
                 ps.insert(0, ("cerca", [], "cerca"))
@@ -8003,6 +8266,8 @@ def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto
                     nc.append(dict(corte_exacto(db, salto_fino(pares_salto, tj, La, Lb, 0.0)), fijo=True,
                                    desplazado=True))
                 else:
+                    if hi - lo >= ACOTAR_HUECO and abs(d - d_prev) >= CONTRASTE_DUDA_SALTO:
+                        lo, hi = acotar_cambio(x, y if y_golpes is None else y_golpes, lo, hi, L[i] + d_prev, L[i] + d)
                     nc.append(punto_entre(db, lo, hi, d - d_prev))
                 bordes.append(nc[-1]["c"])
                 nuevos += 1
@@ -8036,7 +8301,7 @@ def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto
     buenas_v = [(centro(w), ventanas[w][1] + float(picos[w]) / 1000) for w in range(len(ventanas))
                 if buenas[w] and np.isfinite(picos[w]) and not trozos[de_ventana[w]].get("lejos")]
     return nL, nc, dict(estado="corregido", n=n, mediana=mediana, partes=unidas, nuevos=nuevos, dudas=dudas,
-                        apoyos=apoyos, ventanas=buenas_v)
+                        apoyos=apoyos, ventanas=buenas_v, envolvente=envolvente)
 
 
 def avisos_dudas(inf, de="del castellano"):
@@ -8072,7 +8337,7 @@ def texto_contraste(inf, de="del castellano", ref="la guía"):
     return out
 
 
-def verificar_contraste(x, y, L, cortes, en_len, excluir=(), envolvente=False):
+def verificar_contraste(x, y, L, cortes, en_len, excluir=(), envolvente=False, y_golpes=None):
     """La pista doblada x (mono a AR), montada con L y los cortes, frente al original y: dict(n ventanas buenas,
     p50 y p90 del desplazamiento que queda en ms (en valor absoluto), por_seg [(ventanas, mediana en ms)] de cada tramo
     colocado, colocación). excluir: [(desde, hasta)] en s del resultado (rellenos con el original)."""
@@ -8084,8 +8349,11 @@ def verificar_contraste(x, y, L, cortes, en_len, excluir=(), envolvente=False):
                 if not any(t0 < e1 and t0 + largo > e0 for e0, e1 in excluir)]
     if not ventanas:
         return dict(n=0, por_seg=[], coloc=coloc)
-    pares = senales_contraste(z, y, envolvente)
-    _, picos, fuerza = medir_contraste(pares, ventanas)
+    pares, sesgo = senales_contraste(z, y, envolvente, y_golpes), None
+    if envolvente:
+        _, picos, fuerza, _, sesgo = medir_envolventes(pares, ventanas)
+    else:
+        _, picos, fuerza = medir_contraste(pares, ventanas)
     ok = fuerza >= CONTRASTE_FIABLE
     r = np.abs(picos[ok])
     centros = np.array([t0 + largo / 2 for t0, _ in ventanas])
@@ -8106,7 +8374,7 @@ def verificar_contraste(x, y, L, cortes, en_len, excluir=(), envolvente=False):
             j += 1
         n = j - i + 1
         if n >= CONTRASTE_LEJOS_SEGUIDAS:
-            _, pk, fz = medir_contraste(pares, ventanas[i:j + 1], busca=CONTRASTE_LEJOS)
+            _, pk, fz = medir_contraste(pares, ventanas[i:j + 1], largo, CONTRASTE_LEJOS, envolvente, sesgo)
             lejos = [v / 1000 for v, f in zip(pk, fz) if f >= CONTRASTE_LEJOS_ENCAJA and abs(v) > CONTRASTE_BUSCA * 1000]
             if len(lejos) >= max(CONTRASTE_LEJOS_SEGUIDAS, 0.6 * n):
                 d = float(np.median(lejos))
@@ -8119,13 +8387,156 @@ def verificar_contraste(x, y, L, cortes, en_len, excluir=(), envolvente=False):
                 descolocados=descolocados)
 
 
+# Comprobación final del castellano ya montado, en todo el resultado y sin excepciones (1.4.38). La verificación con el
+# castellano avisa por tramos enteros y se salta lo que ha colocado la imagen: en El increíble Hulk 2x13 un trozo de 4
+# minutos 0,4 s adelantado salía solo como «escúchalo», y se vio midiendo el resultado a mano contra la RAW. Es esa
+# medida: las subidas de energía en ventanas cortas, con el pico claramente por encima de todo lo demás
+MONTADO_VENTANA = (8.0, 2.5)     # s de cada ventana y cada cuánto
+MONTADO_BUSCA = 1.5              # s a cada lado de su sitio
+MONTADO_MARGEN = 0.1             # lo que el pico gana a todo lo que esté a más de 150 ms de él
+MONTADO_SEGUIDAS = 4             # ventanas medidas seguidas (sin otra medida entre medias) que dicen lo mismo (+-40 ms)...
+MONTADO_MS = 80.0                # ms: ...y se apartan esto o más: se avisa (75 ms, en el Hulk 2x03, no se notaban; 225, sí)
+MONTADO_CORREGIR = 100.0         # ms: desde aquí, antes de montar, se corrige (repasar_trechos)
+MONTADO_MAXIMO = 12              # trechos que se corrigen como mucho: con más, algo de fondo va mal y es mejor avisar
+MONTADO_MINUTOS = 0.25           # minutos con alguna medida, del total, para poder decir que se ha comprobado
+
+
+def comprobar_montado(z, y, excluir=()):
+    """El castellano z ya montado (mono a AR, tiempo del resultado) frente al original y (mono a AR, remuestreado):
+    dict(n ventanas medidas, minutos con alguna medida, de cuántos, trechos [(desde, hasta, ms, ventanas)] que se
+    apartan; positivo: el castellano va adelantado; sesgo de la medida en ms). excluir: [(desde, hasta)] en s (rellenos
+    con el original)."""
+    largo, paso = MONTADO_VENTANA
+    fin = min(len(z), len(y)) / AR
+    libres = [float(t) for t in np.arange(MONTADO_BUSCA + 0.5, fin - largo - MONTADO_BUSCA - 0.5, paso)
+              if not any(t < e1 and t + largo > e0 for e0, e1 in excluir)]
+    minutos = {int(t // 60) for t in libres}
+    if not libres:
+        return dict(n=0, minutos=0, de=0, trechos=[], sesgo=0.0)
+    C, pk = curvas_envolvente(subidas_energia(z), subidas_energia(y), [(t, 0.0) for t in libres], largo, MONTADO_BUSCA)
+    nb = C.shape[1] // 2
+    ms = np.arange(-nb, nb + 1)
+    med = [(t, float(k)) for t, c, k in zip(libres, C, pk) if np.isfinite(k) and c.max() >= CONTRASTE_FIABLE
+           and c.max() - c[np.abs(ms - k) > 150].max() >= MONTADO_MARGEN]
+    # (las subidas se ven siempre unos ms antes que los graves, con los que se coloca: ese sesgo no es un desfase)
+    cerca = [k for _, k in med if abs(k) < 40]
+    sesgo = float(np.median(cerca)) if len(cerca) >= CONTRASTE_MIN_VENTANAS else 0.0
+    trechos, i = [], 0
+    while i < len(med):
+        j = i
+        while j + 1 < len(med) and abs(med[j + 1][1] - med[i][1]) <= 40:
+            j += 1
+        d = float(np.median([k for _, k in med[i:j + 1]])) - sesgo
+        if j - i + 1 >= MONTADO_SEGUIDAS and abs(d) >= MONTADO_MS:
+            trechos.append((med[i][0], med[j][0] + largo, d, j - i + 1))
+        i = j + 1
+    return dict(n=len(med), minutos=len({int(t // 60) for t, _ in med}), de=len(minutos), trechos=trechos, sesgo=sesgo)
+
+
+def poner_trecho(L, cortes, c0, c1, Ln, dur):
+    """(L, cortes) con lo de c0 a c1 (dict de corte, o None: el principio o el final) al desfase Ln."""
+    t0, t1 = (0.0 if c0 is None else c0["c"]), (dur if c1 is None else c1["c"])
+    bordes = [0.0] + [c["c"] for c in cortes] + [dur]
+    partes = []                     # (desde, corte con que empieza, desfase)
+    for i, l_ in enumerate(L):
+        a, b, c = bordes[i], bordes[i + 1], (cortes[i - 1] if i else None)
+        if a < t0:
+            partes.append((a, c, l_))
+        if a <= t0 < b or (t0 == 0.0 and i == 0):
+            partes.append((t0, c0, Ln))
+        if b > t1 and t1 < dur:
+            partes.append((max(a, t1), c if a >= t1 else c1, l_))
+    nL, nc = [partes[0][2]], []
+    for _, c, l_ in partes[1:]:
+        if abs(l_ - nL[-1]) < 0.002:
+            continue
+        nL.append(l_)
+        nc.append(c)
+    return nL, nc
+
+
+def repasar_trechos(x, y_golpes, L, cortes, dur, en_len, db):
+    """Repaso de lo que, montado como va a quedar, sigue fuera de su sitio en un trecho corto (comprobar_montado: el
+    contraste mide con ventanas de 15 s y un trecho de 20 s dentro de un trozo no lo ve). Cada uno de MONTADO_CORREGIR o
+    más se lleva a su sitio, con sus bordes donde cambia el sonido (acotar_cambio); si al lado ya va así, lo que estaba
+    mal era el corte, y se mueve. Se queda solo si al volver a medir desaparece sin que salga otro. Devuelve (L, cortes,
+    líneas del informe)."""
+    sesgo = [0.0]
+
+    def medir(L_, c_):
+        m = comprobar_montado(montar(x.reshape(-1, 1), AR, 0.0, L_, c_, en_len, 0)[0][:, 0], y_golpes)
+        sesgo[0] = m["sesgo"]
+        return [q for q in m["trechos"] if abs(q[2]) >= MONTADO_CORREGIR]
+
+    def desfase_de(a_, b_, Lr):
+        """El desfase (s) que más ventanas de x dicen entre a_ y b_ (s del doblaje), se coloque ahora como se coloque (en un
+        trecho puede haber varios tramos, y lo que se aparta se ha medido respecto a uno de ellos), o None."""
+        i0, o0 = max(0.0, a_ - 1.0), max(0.0, a_ - 1.0 + Lr - MONTADO_BUSCA - 1.0)
+        X = subidas_energia(x[int(i0 * AR):int((b_ + 1.0) * AR)])
+        Y = subidas_energia(y_golpes[int(o0 * AR):int((b_ + Lr + MONTADO_BUSCA + 2.0) * AR)])
+        vs = [(float(q - i0), Lr + i0 - o0) for q in np.arange(a_, b_ - largo + 1e-6, 0.5)]
+        if not vs:
+            return None
+        C, pk = curvas_envolvente(X, Y, vs, largo, MONTADO_BUSCA)
+        pk = np.array([k for c, k in zip(C, pk) if np.isfinite(k) and c.max() >= CONTRASTE_FIABLE])
+        if not len(pk):
+            return None
+        votos = [(np.abs(pk - k) <= 20).sum() for k in pk]
+        return Lr + (float(np.median(pk[np.abs(pk - pk[int(np.argmax(votos))]) <= 20])) - sesgo[0]) / 1000
+    malo = lambda ts: sum(b - a for a, b, _, _ in ts)
+    largo = MONTADO_VENTANA[0]
+    L, cortes, lineas, vistos = list(L), list(cortes), [], []
+    trechos = medir(L, cortes)
+    if len(trechos) > MONTADO_MAXIMO:
+        return L, cortes, [f"Repaso del castellano montado: {len(trechos)} trechos fuera de su sitio, demasiados para "
+                           "corregirlos uno a uno; se dejan y se avisa"]
+    while True:
+        t = next((q for q in trechos if not any(abs(q[0] - v) < 1.0 for v in vistos)), None)
+        if t is None:
+            return L, cortes, lineas
+        vistos.append(t[0])
+        ini, fin = limites(cortes, L, dur)
+        centro = (t[0] + t[1]) / 2
+        i = min(range(len(L)), key=lambda k: max(ini[k] + L[k] - centro, centro - fin[k] - L[k], 0.0))
+        que = (f"Repaso del castellano montado: {mmss(t[0])}-{mmss(t[1])} del resultado, seguía {abs(t[2]):.0f} ms "
+               f"{'adelantado' if t[2] > 0 else 'tarde'} ({t[3]} ventanas)")
+        Ln = desfase_de(t[0] - L[i], t[1] - L[i], L[i])
+        if Ln is None:
+            Ln = L[i] + t[2] / 1000
+        d0, d1 = t[0] - L[i], t[1] - L[i]
+        en = lambda q: next((k for k in range(len(L)) if ini[k] <= q < fin[k]), len(L) - 1 if q > 0 else 0)
+        # (si lo de un lado ya va a ese desfase, el suyo justo: el trecho llega hasta ahí y no hace falta otro corte)
+        Ln = next((L[en(q)] for q in (d0 - largo, d1 + largo) if abs(L[en(q)] - Ln) <= 0.04), Ln)
+        lados = []
+        for lo, hi, entra in ((d0 - largo, d0 + largo / 2, True), (d1 - largo / 2, d1 + largo, False)):
+            fuera = L[en(lo if entra else hi)]
+            if (lo <= 1.0 and entra) or (hi >= dur - 1.0 and not entra):
+                lados.append(None)
+                continue
+            if abs(fuera - Ln) <= 0.002:
+                lados.append(corte_exacto(db, lo if entra else hi))
+                continue
+            lo, hi = acotar_cambio(x, y_golpes, lo, hi, *((fuera, Ln) if entra else (Ln, fuera)))
+            lados.append(punto_entre(db, lo, hi, (Ln - fuera) * (1 if entra else -1)))
+        if lados[0] is not None and lados[1] is not None and lados[1]["c"] - lados[0]["c"] < 2.0:
+            lineas.append(que + ", pero no hay dónde cortarlo; se deja")
+            continue
+        nL, nc = poner_trecho(L, cortes, lados[0], lados[1], Ln, dur)
+        nuevos = medir(nL, nc)
+        if malo(nuevos) <= malo(trechos) - 0.5 * (t[1] - t[0]):
+            L, cortes, trechos = nL, nc, nuevos
+            lineas.append(que + "; se lleva a su sitio")
+        else:
+            lineas.append(que + ", pero moverlo no lo arregla; se deja")
+
+
 # ventanas buenas de un tramo que, ya contrastado, siguen diciendo que va desplazado... (1.4.31: como lo firme del
 # contraste, CONTRASTE_FIRME; con 3, en el Hulk 3x11 un tramo se movía 47 ms con solo 3 ventanas)
 REPASO_VENTANAS = 8
 REPASO_RESIDUO = 25.0        # ms ...más que esto (lo mismo que se avisa al final como «desfase residual»)
 
 
-def repasar_contraste(x, y, L, cortes, en_len, envolvente=False, fijos=()):
+def repasar_contraste(x, y, L, cortes, en_len, envolvente=False, fijos=(), y_golpes=None):
     """Repaso del contraste antes de montar: la pista doblada x, montada (a AR) como va a quedar, otra vez frente al
     original y (verificar_contraste). Un tramo que con REPASO_VENTANAS o más ventanas buenas sigue desplazado más de
     REPASO_RESIDUO se lleva a donde dicen, y se queda así solo si al volver a comprobarlo queda al menos a la mitad de lo
@@ -8133,7 +8544,7 @@ def repasar_contraste(x, y, L, cortes, en_len, envolvente=False, fijos=()):
     tres trozos corregidos con 1-4 ventanas se movieron al revés (quedaban 127-158 ms desplazados); la comprobación final
     lo veía, pero solo avisaba, y el usuario lo oyó. fijos: [(desde, hasta)] en s del doblaje que ha colocado la imagen
     (arbitrar_con_imagen): no se mueven. Devuelve (L, líneas del informe)."""
-    v0 = verificar_contraste(x, y, L, cortes, en_len, (), envolvente)
+    v0 = verificar_contraste(x, y, L, cortes, en_len, (), envolvente, y_golpes)
     fijo = lambda i: any(a_ - 1e-6 <= (v0["coloc"][i][0] + v0["coloc"][i][1]) / 2 - L[i] <= b_ + 1e-6
                          for a_, b_ in fijos)
     malos = {i: med for i, (n, med) in enumerate(v0["por_seg"])
@@ -8141,7 +8552,7 @@ def repasar_contraste(x, y, L, cortes, en_len, envolvente=False, fijos=()):
     if not malos:
         return L, []
     nL = [l_ + malos.get(i, 0.0) / 1000 for i, l_ in enumerate(L)]
-    v1 = verificar_contraste(x, y, nL, cortes, en_len, (), envolvente)
+    v1 = verificar_contraste(x, y, nL, cortes, en_len, (), envolvente, y_golpes)
     for i, (n0, m0) in enumerate(v0["por_seg"]):
         n1, m1 = v1["por_seg"][i]
         if i not in malos and m1 is not None and n1 >= REPASO_VENTANAS and \
@@ -8186,6 +8597,43 @@ ISLA_VECINOS = 0.04          # s: ...que no se apartan entre sí más que esto, 
 # la guía inglesa, no con el castellano (de -209 a +175 ms según el trozo firme), y movía 215 ms un trozo de 6 ventanas
 # que decía +199, como el firme de al lado (+221); el castellano salía adelantado y el usuario lo oyó
 CONTRASTE_VECINO = 0.04      # s
+# ¿La imagen del doblaje va con su castellano o con la guía? Se ve en los trozos firmes: si va con el castellano, se
+# aparta de él siempre lo mismo (el redondeo a fotogramas) y de la guía, lo que el contraste ha movido cada trozo; si va
+# con la guía, al revés. En los AVI de El increíble Hulk T2 (1.4.38) iba con la guía (de -24 a -44 ms en todos los trozos
+# del 2x13, y de -181 a +367 respecto al castellano): donde el contraste medía poco la imagen lo devolvía a la guía y el
+# castellano quedaba 0,15-0,4 s descolocado (justo lo que lo movía). Entonces la imagen no dice nada del castellano: no
+# mueve nada, ni se aplica la isla (en esos AVI cada escena del castellano va puesta a mano, y la isla también fallaba)
+IMAGEN_GUIA_MOVIDO = 0.12    # s: lo que tiene que haber movido el contraste un trozo firme respecto a los demás para
+IMAGEN_GUIA_TROZOS = 2       # que distinga los dos casos; hacen falta al menos tantos trozos así (uno solo puede
+                             # tener su propio desfase entre imagen y sonido)...
+IMAGEN_GUIA_VECES = 2.0      # ...y la imagen, tantas veces más dispersa respecto a uno que respecto al otro
+# Y aunque no vaya claramente con la guía: si en más de un tercio de los trozos firmes (al menos 3) la imagen, calibrada,
+# no acierta donde está el castellano (a menos de IMAGEN_TOLERANCIA), tampoco se le puede creer en los dudosos. En el Hulk
+# 2x11 fallaba en unos 100 ms arriba o abajo y movió de 133 a 332 ms siete trozos que el contraste tenía bien
+IMAGEN_FALLOS = 1 / 3
+
+
+def imagen_no_sirve(por_seg, L, info, firme):
+    """(1.4.38) Por qué la imagen del doblaje no sirve para colocar su castellano (texto para el informe), o None si
+    sirve o no se puede saber. Se ve en los trozos firmes con al menos IMAGEN_CORTES_TROZO cambios de plano (de cada uno,
+    la mediana de los suyos): va con la guía, o falla en más de IMAGEN_FALLOS de ellos. L: ya corregido por el contraste
+    (el castellano); la guía estaba en L - d (d = info[i][2])."""
+    con = [i for i in range(len(L)) if firme[i] and len(por_seg[i]) >= IMAGEN_CORTES_TROZO]
+    a = np.array([float(np.median(por_seg[i])) - L[i] for i in con])
+    d = np.array([info[i][2] for i in con])
+    if len(a) < 3:
+        return None
+    disp = lambda v: float(np.mean(np.abs(v - np.median(v))))
+    if (np.abs(d - np.median(d)) >= IMAGEN_GUIA_MOVIDO).sum() >= IMAGEN_GUIA_TROZOS:
+        da, dg = disp(a), disp(a + d)
+        if dg * IMAGEN_GUIA_VECES < da and da - dg >= IMAGEN_TOLERANCIA / 2:
+            return (f"la imagen del doblaje va con la guía, no con el castellano (en los trozos firmes se aparta de la "
+                    f"guía {float(np.median(a + d)) * 1000:+.0f} ms ±{dg * 1000:.0f} y del castellano ±{da * 1000:.0f})")
+    fallan = int((np.abs(a - np.median(a)) > IMAGEN_TOLERANCIA).sum())
+    if fallan > IMAGEN_FALLOS * len(a):
+        return (f"la imagen del doblaje no va a la par de su castellano (falla en {fallan} de los {len(a)} trozos firmes, "
+                f"de {float((a - np.median(a)).min()) * 1000:+.0f} a {float((a - np.median(a)).max()) * 1000:+.0f} ms)")
+    return None
 
 
 def avisos_poca_medida(partes, de="el castellano"):
@@ -8205,11 +8653,21 @@ def avisos_poca_medida(partes, de="el castellano"):
             + ") y sin imagen que lo confirme; conviene escucharlo" for a, b, v in grupos]
 
 
-def arbitrar_con_imagen(L, cortes, contraste, dur, cambios, p):
+def arbitrar_con_imagen(L, cortes, contraste, dur, cambios, p, sonido=None):
     """Lo que el contraste (contrastar_doblada, con guía) ha corregido con menos de CONTRASTE_FIRME ventanas, frente a
     la imagen: cambios = (tm, sm, te, se) de cortes_de_los_dos (los del original a la velocidad del doblaje). Devuelve
-    (L, cortes, fijos [(desde, hasta)] en s del doblaje de lo que ha colocado la imagen, avisos)."""
+    (L, cortes, fijos [(desde, hasta)] en s del doblaje de lo que ha colocado la imagen, avisos). sonido: (x, y), la
+    pista doblada y el original remuestreado, en mono a AR: antes de mover un trozo se mira con los golpes cuál de los dos
+    sitios encaja, el del contraste o el nuevo, y si es el del contraste no se mueve (1.4.38; en El increíble Hulk 2x02 la
+    imagen acertaba en los trozos firmes y aun así movió cuatro mal, de 90 a 470 ms)."""
     tm, sm, te, se = cambios
+
+    def gana_el_sonido(i, nuevo):
+        """Lo que ganan los golpes donde lo tiene el contraste frente a `nuevo` (negativo: encajan en el nuevo)."""
+        if sonido is None or abs(nuevo - L[i]) < CONTRASTE_DUDA_SALTO:
+            return 0.0
+        margen = min(ACOTAR_VENTANA[0] / 2, (fin[i] - ini[i]) / 4)
+        return float(golpes_entre_dos(*sonido, ini[i] + margen, fin[i] - margen, L[i], nuevo).sum())
     ref = np.sort(np.asarray(te)[np.asarray(se) > 0.3])
     # (sin los destellos, donde cualquier desfase encuentra un cambio de plano cerca: en la cabecera del Hulk 3x11 la
     # imagen «confirmaba» un trozo corregido 150 ms de más)
@@ -8246,6 +8704,11 @@ def arbitrar_con_imagen(L, cortes, contraste, dur, cambios, p):
     debil = [pt is not None and pt[3] < CONTRASTE_FIRME and abs(pt[2]) >= CONTRASTE_MIN for pt in info]
     if not any(debil):
         return L, cortes, fijos, avisos
+    motivo = imagen_no_sirve(por_seg, L, info, firme)
+    if motivo:
+        p(f"Contraste con la imagen: {motivo}; no sirve para comprobar los {sum(debil)} trozo(s) corregidos con menos de "
+          f"{CONTRASTE_FIRME} ventanas: se quedan como los mide el sonido")
+        return L, cortes, fijos, avisos_poca_medida(partes)
     offs = [o - L[i] for i in range(len(L)) if firme[i] for o in por_seg[i]]
     if len(offs) >= CORTES_CALIBRAR:
         c = float(np.median(offs))
@@ -8271,6 +8734,13 @@ def arbitrar_con_imagen(L, cortes, contraste, dur, cambios, p):
     nL = list(L)
     fiable = list(firme)            # (lo que vale de vecino para un trozo sin imagen)
     sin_imagen = []
+    # lo que dicen los golpes de cada trozo que la imagen movería; si la desmienten en la mayoría (y al menos en dos),
+    # tampoco se la cree donde no hay golpes que lo digan
+    golpes = {i: gana_el_sonido(i, float(np.median(por_seg[i])) - c) for i in range(len(L))
+              if debil[i] and len(por_seg[i]) >= IMAGEN_CORTES_TROZO
+              and abs(float(np.median(por_seg[i])) - c - L[i]) > IMAGEN_TOLERANCIA}
+    contra = sum(g > ACOTAR_DUDA for g in golpes.values())
+    desmentida = contra >= 2 and contra > sum(g < -ACOTAR_DUDA for g in golpes.values())
     for i in range(len(L)):
         if not debil[i]:
             continue
@@ -8285,7 +8755,15 @@ def arbitrar_con_imagen(L, cortes, contraste, dur, cambios, p):
         if len(por_seg[i]) >= IMAGEN_CORTES_TROZO:
             objetivo = float(np.median(por_seg[i])) - c
             fiable[i] = True
-            if abs(objetivo - L[i]) > IMAGEN_TOLERANCIA:
+            if golpes.get(i, 0.0) > ACOTAR_DUDA or (i in golpes and desmentida and golpes[i] >= -ACOTAR_DUDA):
+                p(f"  {mmss(ini[i])}-{mmss(fin[i])} del doblaje ({v} ventanas): la imagen lo pone "
+                  f"{(objetivo - L[i]) * 1000:+.0f} ms más allá, pero "
+                  + ("los golpes encajan donde está" if golpes[i] > ACOTAR_DUDA else
+                     "los golpes la desmienten en los demás trozos y aquí no dicen nada") + "; se queda")
+                if golpes[i] <= ACOTAR_DUDA:
+                    avisos.append(f"{mmss(ini[i])}-{mmss(fin[i])} del doblaje: el castellano se ha movido con poca medida "
+                                  f"({v} ventanas) y sin imagen que lo confirme; conviene escucharlo")
+            elif abs(objetivo - L[i]) > IMAGEN_TOLERANCIA:
                 nL[i] = objetivo
                 fijos.append((ini[i], fin[i]))
                 p(f"  {mmss(ini[i])}-{mmss(fin[i])} del doblaje ({v} ventanas): la imagen lo pone "
@@ -8302,7 +8780,8 @@ def arbitrar_con_imagen(L, cortes, contraste, dur, cambios, p):
         v = info[i][3]
         if 0 < i < len(L) - 1 and fiable[i - 1] and fiable[i + 1]:
             izq, der = nL[i - 1], nL[i + 1]
-            if abs(izq - der) <= ISLA_VECINOS and min(abs(L[i] - izq), abs(L[i] - der)) >= ISLA_MIN:
+            if abs(izq - der) <= ISLA_VECINOS and min(abs(L[i] - izq), abs(L[i] - der)) >= ISLA_MIN and \
+                    not desmentida and gana_el_sonido(i, (izq + der) / 2) <= ACOTAR_DUDA:
                 nL[i] = (izq + der) / 2
                 fijos.append((ini[i], fin[i]))
                 p(f"  {mmss(ini[i])}-{mmss(fin[i])} del doblaje ({v} ventanas): sin imagen que lo confirme, entre dos "
@@ -11669,9 +12148,13 @@ def escanear_quemados(path, idx, deco="cpu", p=print, proc=None):
                                        "passthrough", "-vf", vf, "-f", "rawvideo", "-"],
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, **SIN_VENTANA)
         pts = []
+        # (con la GPU, vigilado: si se cuelga, se cierra y se prueba con la CPU; VigiaGPU)
+        vigia = VigiaGPU(proc) if "-hwaccel" in entrada else None
 
         def leer_tiempos():
             for ln in proc.stderr:
+                if vigia is not None:
+                    vigia.latido()
                 m = RE_PTS.search(ln)
                 if m:
                     pts.append(float(m[1]))
@@ -11689,6 +12172,8 @@ def escanear_quemados(path, idx, deco="cpu", p=print, proc=None):
                 b = proc.stdout.read(TAM)
                 if len(b) < TAM:
                     break
+                if vigia is not None:
+                    vigia.latido()
                 a = np.frombuffer(b, np.uint8)
                 fr = (a[:NY].reshape(BH, W), a[NY:NY + NC].reshape(BH // 2, W // 2),
                       a[NY + NC:].reshape(BH // 2, W // 2))
@@ -11732,6 +12217,8 @@ def escanear_quemados(path, idx, deco="cpu", p=print, proc=None):
             proc.stdout.close()
             proc.wait()
             hilo.join(5)
+            if vigia is not None:
+                vigia.parar()
         if ev is not None:
             cerrar(ev)
         return brutos, pts, i
@@ -13248,6 +13735,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     L_medido, cortes_medidos = list(L), list(cortes)       # para comprobarlo con la imagen, que no ve lo de a mano
     # con guía: ¿la pista doblada va de verdad a la par de ella? Se contrasta con el original (contrastar_doblada)
     contraste = y8 = x_contraste = None     # x_contraste: la pista doblada en mono a AR con que se ha contrastado
+    y_golpes = None         # (el original remuestreado, para las subidas de energía del contraste: senales_contraste)
     fijos_img = []          # trozos (s del doblaje) que ha colocado la imagen (arbitrar_con_imagen)
     L_base, cortes_base = list(L), list(cortes)             # (las demás pistas dobladas se contrastan desde lo medido)
     ref_contraste, estricto = "la guía", False
@@ -13265,17 +13753,21 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         """El original en mono a AR, a la velocidad del resultado. Con el tono corregido, la onda del doblaje no se
         parece a la del original remuestreado, pero en los graves sí a la del original acelerado sin cambiar el tono
         (como al comparar la imagen con el sonido; si no se parece, el contraste lo dice y no toca nada); atempo lo
-        retrasa unos ms, y la guía se ha colocado contra el remuestreado: se descuenta (sin_retardo)."""
+        retrasa unos ms, y la guía se ha colocado contra el remuestreado: se descuenta (sin_retardo). Deja en y_golpes
+        el remuestreado."""
+        nonlocal y_golpes
         y = cargar_sin_tono(en_path, st_en, AR, vel) if con_envolvente else None
         y_res = en8.mean(1).astype(np.float32)
         if vel != v_en8:
             y_res = acelerar(y_res, vel / v_en8)
+        y_golpes = y_res
         return y_res if y is None else sin_retardo(y, y_res)
 
     if st_es["index"] in mono8 and not video and curva is None:
         t_c = time.time()
         y8, x_contraste = original_contraste(), mono8[st_es["index"]]
-        L, cortes, contraste = contrastar_doblada(x_contraste, y8, L, cortes, dur_es, dame_db, con_envolvente)
+        L, cortes, contraste = contrastar_doblada(x_contraste, y8, L, cortes, dur_es, dame_db, con_envolvente,
+                                                  y_golpes=y_golpes)
         for linea in texto_contraste(contraste):
             p(linea)
         if contraste["estado"] == "corregido" and st_guia is not None and medir != "audio" and \
@@ -13294,7 +13786,8 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
                             if imagen_parcial else None)
                 cv_a = cortes_de_los_dos(es_path, en_path, st_es, st_en, vel, p, decodificar, trozos=trozos_a)
             if cv_a is not None:
-                L, cortes, fijos_img, av_img = arbitrar_con_imagen(L, cortes, contraste, dur_es, cv_a, p)
+                L, cortes, fijos_img, av_img = arbitrar_con_imagen(L, cortes, contraste, dur_es, cv_a, p,
+                                                                   (x_contraste, y_golpes))
                 avisos_contraste += av_img
             else:
                 avisos_contraste += avisos_poca_medida(contraste["partes"])
@@ -13313,7 +13806,8 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         if contraste["estado"] != "sin_medida":
             # (lo que el contraste ha dejado desplazado, se ve montándolo: repasar_contraste; lo que ha colocado la
             # imagen, no)
-            L, lineas_rep = repasar_contraste(x_contraste, y8, L, cortes, en_len, con_envolvente, fijos_img)
+            L, lineas_rep = repasar_contraste(x_contraste, y8, L, cortes, en_len, contraste["envolvente"], fijos_img,
+                                               y_golpes)
             for linea in lineas_rep:
                 p(linea)
         CRONO["contraste"] = time.time() - t_c
@@ -13384,7 +13878,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
             L_base, cortes_base = list(L), list(cortes)
             ref_contraste, estricto = "su imagen", True
             L, cortes, contraste = contrastar_doblada(x_contraste, y8, L, cortes, dur_es, dame_db, con_envolvente,
-                                                      estricto=True)
+                                                      estricto=True, y_golpes=y_golpes)
             for linea in texto_contraste(contraste, ref="su imagen"):
                 p(linea)
             if contraste["estado"] == "corregido":
@@ -13449,6 +13943,13 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
                                         "corregido, conviene comprobarlo")
             CRONO["contraste"] = time.time() - t_c
         voz_c = None
+    # lo que, montado, sigue fuera de su sitio en un trecho corto (repasar_trechos)
+    if contraste is not None and contraste["estado"] != "sin_medida" and y_golpes is not None and curva is None:
+        t_c = time.time()
+        L, cortes, lineas_rep = repasar_trechos(x_contraste, y_golpes, L, cortes, dur_es, en_len, dame_db())
+        for linea in lineas_rep:
+            p(linea)
+        CRONO["contraste"] = CRONO.get("contraste", 0.0) + time.time() - t_c
     if correcciones:        # a mano, sobre lo medido (leer_correcciones); los cortes nuevos, en un silencio
         if db is None:
             es = cargar_es()
@@ -13698,14 +14199,24 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     excl_rellenos = [((a0 - pre) / fs, (a1 - pre) / fs) for _, a0, a1, _ in rellenos]
     if contraste is not None and contraste["estado"] != "sin_medida":
         t_c = time.time()
-        vc = verificar_contraste(x_contraste, y8, L, cortes, en_len, excl_rellenos, con_envolvente)
+        vc = verificar_contraste(x_contraste, y8, L, cortes, en_len, excl_rellenos, contraste["envolvente"], y_golpes)
         CRONO["contraste"] = CRONO.get("contraste", 0.0) + time.time() - t_c
     elif not video and x_sin_guia is not None:
         # (Diagnóstico asesinato 6x09 solo con el castellano, 9 % de ventanas que se parecen: su verificación decía 4,6
         # ms y una medida aparte, 21; no se corrige nada con esto, se dice y se avisa si un tramo pasa de 25 ms)
         t_c = time.time()
-        vc = verificar_contraste(x_sin_guia, original_contraste(), L, cortes, en_len, excl_rellenos, con_envolvente)
+        y_ver = original_contraste()
+        vc = verificar_contraste(x_sin_guia, y_ver, L, cortes, en_len, excl_rellenos, con_envolvente, y_golpes)
+        y_ver = None
         CRONO["contraste"] = CRONO.get("contraste", 0.0) + time.time() - t_c
+    # y todo el castellano montado, trecho a trecho, tenga quien lo tenga colocado (comprobar_montado)
+    montado, x_mont = None, x_contraste if x_contraste is not None else (None if video else x_sin_guia)
+    if x_mont is not None and y_golpes is not None and curva is None:
+        t_c = time.time()
+        montado = comprobar_montado(montar(x_mont.reshape(-1, 1), AR, 0.0, L, cortes, en_len, 0)[0][:, 0], y_golpes,
+                                    excl_rellenos)
+        CRONO["contraste"] = CRONO.get("contraste", 0.0) + time.time() - t_c
+    x_mont = None
     # voz contra voz en todo el resultado: donde el original habla y el castellano calla, y al revés (comprobar_voces).
     # Con el castellano tal cual (sin montar: un solo desfase), su pista leída a 16 kHz con ese desfase (hasta la 1.4.25
     # no se comprobaba: un trozo que la medida no viera pasaba sin aviso). Con el castellano estirado por la velocidad
@@ -13796,6 +14307,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     for i, (n, med) in enumerate(v["por_seg"]):
         if med is not None and n >= 3 and abs(med) > residuo_max:
             avisos.append(f"tramo {i + 1} ({mmss(lugar_v[i][0])}-{mmss(lugar_v[i][1])}): desfase residual {med:+.0f} ms")
+    residuos = []           # (desde, hasta, ms) ya avisados por tramos, para no repetirlos (comprobar_montado)
     for i_c, ((n, med), (a0, a1)) in enumerate(zip(vc["por_seg"] if vc else [], vc["coloc"] if vc else [])):
         # (positivo: en el original suena más tarde, así que el castellano va adelantado; lo que ha colocado la imagen
         # porque el sonido medía poco, no: eso mismo es lo que dice aquí, y ya tiene su aviso)
@@ -13805,8 +14317,26 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         if med is not None and n >= 3 and abs(med) > residuo_max:
             avisos.append(f"{mmss(a0)}-{mmss(a1)}: el castellano queda {abs(med):.0f} ms "
                           f"{'adelantado' if med > 0 else 'tarde'} del original (desfase residual, contrastado con él)")
+            residuos.append((a0, a1, med))
     # trechos que tras el montaje no encajan en su sitio pero sí más lejos (la guía o el propio doblaje, como se haya
     # medido; y el castellano, si se ha contrastado)
+    if montado is not None:
+        cuanto_m = f"{montado['minutos']} de {montado['de']} minutos con sonido en común"
+        if montado["minutos"] < MONTADO_MINUTOS * montado["de"] or not montado["n"]:
+            p("Comprobación del castellano montado: comparte demasiado poco sonido con el original para comprobarlo "
+              f"({cuanto_m})")
+        elif not montado["trechos"]:
+            p(f"Comprobación del castellano montado: en su sitio en todo lo que se puede medir ({cuanto_m}, "
+              f"{montado['n']} ventanas)")
+        else:
+            p(f"Comprobación del castellano montado: {len(montado['trechos'])} trecho(s) fuera de su sitio ({cuanto_m}, "
+              f"{montado['n']} ventanas):")
+        for a0, a1, d, n in montado["trechos"]:
+            p(f"  {mmss(a0)}-{mmss(a1)} del resultado: {abs(d):.0f} ms {'adelantado' if d > 0 else 'tarde'} ({n} ventanas)")
+            # (si ya lo dice el aviso de un tramo que lo cubre casi entero, hacia el mismo lado, no se repite)
+            if not any(min(a1, b1) - max(a0, b0) >= 0.8 * (a1 - a0) and d * m > 0 for b0, b1, m in residuos):
+                avisos.append(f"{mmss(a0)}-{mmss(a1)}: el castellano queda {abs(d):.0f} ms "
+                              f"{'adelantado' if d > 0 else 'tarde'} del original (desfase residual, contrastado con él)")
     avisos += avisos_descolocados(v.get("descolocados", []), "de la guía" if st_guia else "del doblaje")
     avisos += avisos_descolocados(vc.get("descolocados", []) if vc else [])
     avisos += avisos_empalmes(v.get("empalmes", []), "de la guía" if st_guia else "del doblaje")
@@ -13894,7 +14424,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
                     x_s = np.concatenate([np.zeros(d_n, np.float32), x_s]) if d_n > 0 else x_s[-d_n:]
                     db_s = niveles_db(x_s.reshape(-1, 1), AR)
                     L_s, cortes_s, inf_s = contrastar_doblada(x_s, y8, L_base, cortes_base, dur_es, lambda: db_s,
-                                                              con_envolvente, estricto)
+                                                              con_envolvente, estricto, y_golpes)
                     for linea in texto_contraste(inf_s, f"de la pista {describir_pista(s)}", ref_contraste):
                         p(linea)
                     for a_ in avisos_dudas(inf_s, f"de la pista {describir_pista(s)}") + \
