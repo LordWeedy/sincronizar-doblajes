@@ -88,7 +88,7 @@ butter, fftconvolve, resample_poly, sosfilt, sosfiltfilt = (
     _de_scipy("scipy.signal", n) for n in ("butter", "fftconvolve", "resample_poly", "sosfilt", "sosfiltfilt"))
 sp_fft = _ModuloScipy("scipy.fft")
 
-VERSION = '1.4.39'
+VERSION = '1.4.40'
 
 
 def _version_programa():
@@ -8117,6 +8117,9 @@ def contrastar_golpes(x, y, L, cortes, dur, dame_db, protegidos=(), fs=AR, senal
 ACOTAR_HUECO = 3.0           # s: con un hueco menor no se acota
 ACOTAR_VENTANA = (6.0, 0.5)  # s de cada ventana y cada cuánto
 ACOTAR_DUDA = 1.0            # lo que puede perder otro punto frente al mejor (suma de parecidos) y seguir valiendo
+# El cambio que caía entre dos tramos de la guía iba siempre en el corte de ella, sin mirar si el castellano salta ahí: en
+# El increíble Hulk 2x14 (1.4.39) saltaba 75 s después, y todo ese trecho iba 0,23 s adelantado (soltar_de_la_guia)
+ACOTAR_CORTE = 2.0           # lo que tienen que ganar los golpes (suma de parecidos) para sacarlo del corte de la guía
 
 
 def golpes_entre_dos(x, y, lo, hi, La, Lb):
@@ -8173,6 +8176,52 @@ def acotar_cambio(x, y, lo, hi, La, Lb):
     borde = lambda q: lo + (q - 0.5) * paso
     desde, hasta = max(lo, borde(i) - 1.0), min(hi, borde(j) + 1.0)
     return (desde, hasta) if hasta - desde >= 1.0 else (lo, hi)
+
+
+def soltar_de_la_guia(x, y, nL, nc, partes, apoyo, de_guia, dame_db):
+    """Los cambios de desplazamiento del castellano que contrastar_doblada ha dejado en un corte de la guía (de_guia: si lo
+    es cada corte de nc) porque ahí cambia de tramo: si los golpes de x (mono a AR) dicen que salta en otro sitio, entre la
+    última ventana buena de un lado y la primera del otro (apoyo: sus centros, [(primera, última) o None] de cada parte), el
+    corte de la guía se queda donde está, con el mismo desplazamiento a los dos lados, y el salto del castellano va aparte.
+    Cambia las listas; devuelve cuántos cortes nuevos hay."""
+    nuevos, k = 0, 0
+    while k < len(nc):
+        (a1, _, d1, _, n1), (c, b2, d2, _, n2) = partes[k], partes[k + 1]
+        if not de_guia[k] or not CONTRASTE_DUDA_SALTO <= abs(d1 - d2) <= CONTRASTE_BUSCA or "cerca" in (n1, n2):
+            k += 1
+            continue
+        g1, g2 = nL[k] - d1, nL[k + 1] - d2
+        lo = max(a1, apoyo[k][1] - 3) if apoyo[k] else a1
+        hi = min(b2, apoyo[k + 1][0] + 3) if apoyo[k + 1] else b2
+        antes = np.cumsum(-golpes_entre_dos(x, y, lo, c, g1 + d1, g1 + d2)[::-1]) if c - lo >= ACOTAR_HUECO else np.zeros(1)
+        luego = np.cumsum(golpes_entre_dos(x, y, c, hi, g2 + d1, g2 + d2)) if hi - c >= ACOTAR_HUECO else np.zeros(1)
+        despues = luego.max() >= antes.max()
+        if max(luego.max(), antes.max()) < ACOTAR_CORTE:
+            k += 1
+            continue
+        g, (lo, hi) = (g2, (c, hi)) if despues else (g1, (lo, c))
+        corte = punto_entre(dame_db(), *acotar_cambio(x, y, lo, hi, g + d1, g + d2), d2 - d1)
+        t = corte["c"]
+        if despues:
+            # (del corte de la guía al salto, como lo de antes)
+            resto = b2 - t >= 1.0
+            trozo = ([c, t if resto else b2, d1, 0, ""], g + d1, None)
+            donde, quita = k + 1, 0 if resto else 1
+            partes[k + 1][0] = t
+        else:
+            resto = t - a1 >= 1.0
+            trozo = ([t if resto else a1, c, d2, 0, ""], g + d2, None)
+            donde, quita = (k + 1, 0) if resto else (k, 1)
+            partes[k][1] = t
+        partes[donde:donde + quita], nL[donde:donde + quita], apoyo[donde:donde + quita] = ([v] for v in trozo)
+        if resto:
+            # (el corte nuevo, detrás del de la guía o delante)
+            nc.insert(k + 1 if despues else k, corte)
+            de_guia.insert(k + 1 if despues else k, False)
+            nuevos += 1
+            k += 1
+        k += 1
+    return nuevos
 
 
 def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto=False, y_golpes=None):
@@ -8253,6 +8302,7 @@ def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto
     apoya = lambda j, w: not isinstance(j, str) and w in trozos[j]["apoyo"]
     db = None
     nL, nc, partes, nuevos, dudas = [], [], [], 0, []
+    apoyo_de, de_guia = [], []
     for i in range(len(L)):
         ws = [w for w in range(len(ventanas)) if de_tramo[w] == i]
         ps = []
@@ -8360,12 +8410,23 @@ def contrastar_doblada(x, y, L, cortes, dur, dame_db, envolvente=False, estricto
                     dudas.append((lo, hi, nc[-1]["c"]))
             nL.append(L[i] + d)
             nota = parte[2] if len(parte) > 2 else (j if isinstance(j, str) else "")
-            partes.append([None, None, d, sum(1 for w in wsj if apoya(j, w)), nota])
+            con = [centro(w) for w in wsj if apoya(j, w)]
+            partes.append([None, None, d, len(con), nota])
+            apoyo_de.append((con[0], con[-1]) if con else None)
         bordes.append(fin[i])
         for k in range(len(ps)):
             partes[len(partes) - len(ps) + k][:2] = bordes[k], bordes[k + 1]
+        de_guia += [False] * (len(nc) - len(de_guia))
         if i < len(L) - 1:
             nc.append(cortes[i])
+            de_guia.append(True)
+    if db is None:
+        # (los niveles, solo si al final hay que cortar)
+        guardado = []
+        niveles = lambda: guardado[0] if guardado else guardado.append(dame_db()) or guardado[0]
+    else:
+        niveles = lambda: db
+    nuevos += soltar_de_la_guia(x, y if y_golpes is None else y_golpes, nL, nc, partes, apoyo_de, de_guia, niveles)
     # tramos que se quedan con el mismo desplazamiento: el corte entre ellos sobra
     i = 0
     while i < len(nc):
@@ -8477,7 +8538,9 @@ def verificar_contraste(x, y, L, cortes, en_len, excluir=(), envolvente=False, y
 # minutos 0,4 s adelantado salía solo como «escúchalo», y se vio midiendo el resultado a mano contra la RAW. Es esa
 # medida: las subidas de energía en ventanas cortas, con el pico claramente por encima de todo lo demás
 MONTADO_VENTANA = (8.0, 2.5)     # s de cada ventana y cada cuánto
-MONTADO_BUSCA = 1.5              # s a cada lado de su sitio
+MONTADO_BUSCA = 1.5              # s a cada lado de su sitio...
+MONTADO_LEJOS = 4.0              # ...y, si ahí no se parece a nada, hasta aquí, con este parecido en los graves y en la voz
+MONTADO_LEJOS_PARECIDO = 0.7
 MONTADO_MARGEN = 0.1             # lo que el pico gana a todo lo que esté a más de 150 ms de él
 MONTADO_SEGUIDAS = 4             # ventanas medidas seguidas (sin otra medida entre medias) que dicen lo mismo (+-40 ms)...
 MONTADO_MS = 80.0                # ms: ...y se apartan esto o más: se avisa (75 ms, en el Hulk 2x03, no se notaban; 225, sí)
@@ -8514,8 +8577,8 @@ def comprobar_montado(z, y, excluir=()):
     minutos = {int(t // 60) for t in libres}
     if not libres:
         return dict(n=0, minutos=0, de=0, trechos=[], sesgo=0.0, sin_medida=[])
-    curvas = [curvas_envolvente(a, b, [(t, 0.0) for t in libres], largo, MONTADO_BUSCA)
-              for a, b in zip(senales_montado(z), sy)]
+    senales_z = senales_montado(z)
+    curvas = [curvas_envolvente(a, b, [(t, 0.0) for t in libres], largo, MONTADO_BUSCA) for a, b in zip(senales_z, sy)]
     pk = curvas[0][1]
     ms = np.arange(curvas[0][0].shape[1]) - curvas[0][0].shape[1] // 2
 
@@ -8538,6 +8601,20 @@ def comprobar_montado(z, y, excluir=()):
     peso = np.where(juntas, np.where(muy, MONTADO_PESOS[2], MONTADO_PESOS[1]), MONTADO_PESOS[0])
     med = [(t, float(np.median(p_)) if j else float(p_[0]), float(q))
            for t, p_, u, j, q in zip(libres, picos.T, sola, juntas, peso) if u or j]
+    # las que no se parecen a nada de alrededor, más lejos: un trecho de 15 s a 1,8 s de su sitio (Hulk 2x08, 1.4.39) quedaba
+    # fuera de lo que se mira aquí, y para buscar_trozos era corto. Solo si los graves y la voz lo dicen muy claro
+    hechas = {t for t, *_ in med}
+    resto = [t for t in libres if t not in hechas]
+    if resto:
+        lejos = [curvas_envolvente(a, b, [(t, 0.0) for t in resto], largo, MONTADO_LEJOS)
+                 for a, b in zip(senales_z[1:], sy[1:])]
+        ms_l = np.arange(lejos[0][0].shape[1]) - lejos[0][0].shape[1] // 2
+        for t, c1, k1, c2, k2 in zip(resto, *lejos[0], *lejos[1]):
+            if (np.isfinite(k1) and np.isfinite(k2) and abs(k1 - k2) <= MONTADO_ACUERDO and abs(k1) > MONTADO_BUSCA * 900
+                    and all(c.max() >= MONTADO_LEJOS_PARECIDO
+                            and c.max() - c[np.abs(ms_l - k) > 150].max() >= 2 * MONTADO_MARGEN for c, k in ((c1, k1), (c2, k2)))):
+                med.append((t, float(k1 + k2) / 2, MONTADO_PESOS[1]))
+        med.sort()
     trechos, i = [], 0
     while i < len(med):
         j = i
@@ -8572,6 +8649,10 @@ TROZO_CLARO = 8.0                # desviaciones típicas que destaca su mejor si
 TROZO_AQUI = 0.6                 # ...y lo que puede destacar, respecto a eso, donde está ahora (±0,6 s)
 TROZO_SEGUIDAS = 3               # ventanas seguidas que dicen el mismo sitio (±TROZO_IGUAL)
 TROZO_IGUAL = 0.04               # s
+TROZO_BORDE = (3.0, 0.5)         # s de cada ventana, y cada cuánto, para buscar dónde empieza y dónde acaba
+ENCAJE_CERCA = 0.06              # s: un tramo puede ir hasta ±45 ms de su sitio (TOLERANCIA_TROZOS)
+EMPEORA_BIEN = 0.5               # parecido (media de las tres señales) con que una ventana estaba en su sitio...
+EMPEORA_BAJA = 0.25              # ...y lo que pierde al moverla para decir que se ha estropeado (empeorados)
 
 
 def senales_trozo(x):
@@ -8652,13 +8733,86 @@ def desfase_mas_dicho(x, y_golpes, a_, b_, Lr, sesgo=0.0):
     return Lr + (float(np.median(pk[np.abs(pk - pk[int(np.argmax(votos))]) <= 20])) - sesgo) / 1000
 
 
-def repasar_trozos(x, y_golpes, L, cortes, dur, en_len, db):
+def parecido_montado(x, sy, ts, Ls, largo, cerca=ENCAJE_CERCA):
+    """Lo que se parece x (mono a AR) al original (sy: sus senales_montado) en ventanas de largo s centradas en ts (s del
+    doblaje), cada una con su desfase de Ls (±cerca s): [media de las tres señales]."""
+    o, h = max(0.0, min(ts) - largo / 2 - 1.0), max(ts) + largo / 2 + 1.0
+    X = senales_montado(x[int(o * AR):int(h * AR)])
+    vs = [(float(t) - largo / 2 - o, float(l_) + o) for t, l_ in zip(ts, Ls)]
+    # (con el margen que curvas_envolvente no da por bueno: un pico a 45 ms, dentro de la tolerancia, salía como 0)
+    return np.mean([curvas_envolvente(a, b, vs, largo, cerca + CONTRASTE_BORDE)[0].max(axis=1) for a, b in zip(X, sy)], axis=0)
+
+
+def borde_trozo(x, sy, L, cortes, ini, fin, dur, d, Ln, entra, db):
+    """El corte por donde empieza (entra) o acaba, cerca de d (s del doblaje), un trozo que pasa al desfase Ln; None si llega al
+    principio o al final. Es el punto con el que mejor encaja todo lo de alrededor: lo de fuera como estaba, sea de un tramo
+    o de varios, y lo de dentro con Ln. (Hasta la 1.4.39 solo se comparaba con el tramo de 15 s más allá, con las subidas de
+    energía y a ±25 ms: en El increíble Hulk 2x08 el trozo se llevaba 8 s de antes y 13 de después que ya estaban bien.)"""
+    m = TROZO_VENTANA[0]
+    lo, hi = (max(0.0, d - m), d + m / 2) if entra else (d - m / 2, min(dur, d + m))
+    if (lo <= 1.0 and entra) or (hi >= dur - 1.0 and not entra):
+        return None
+    en = lambda q: next((k for k in range(len(L)) if q < fin[k]), len(L) - 1)
+    largo, paso = TROZO_BORDE
+    ts = np.arange(lo, hi + 1e-6, paso)
+    estaba, va = parecido_montado(x, sy, ts, [L[en(t)] for t in ts], largo), parecido_montado(x, sy, ts, [Ln] * len(ts), largo)
+    gana = np.where(np.maximum(estaba, va) >= CONTRASTE_FIABLE, estaba - va, 0.0) * (1 if entra else -1)
+    suma = np.concatenate(([0.0], np.cumsum(gana)))         # (como acotar_cambio)
+    J = 2 * suma - suma[-1]
+    i = j = int(np.argmax(J))
+    valen = J >= J[i] - ACOTAR_DUDA
+    while i > 0 and valen[i - 1]:
+        i -= 1
+    while j < len(J) - 1 and valen[j + 1]:
+        j += 1
+    a, b = max(lo, lo + (i - 0.5) * paso - 0.5), min(hi, lo + (j - 0.5) * paso + 0.5)
+    fuera = L[en((a + b) / 2)]
+    antes, despues = (fuera, Ln) if entra else (Ln, fuera)
+    # (lo que se quita tiene que caber entre los dos lados: lo de en medio no va con ninguno)
+    falta = max(antes - despues, 0.0) - (b - a)
+    if falta > 0:
+        a, b = max(0.0, a - falta / 2), min(dur, b + falta / 2)
+    c = punto_entre(db, a, b, despues - antes)
+    # (junto a un corte que ya había, ese: un trozo de menos de un segundo no es de nadie)
+    k = en(c["c"])
+    if entra and k and c["c"] - ini[k] < 1.0:
+        return cortes[k - 1]
+    if not entra and k < len(cortes) and fin[k] - c["c"] < 1.0:
+        return cortes[k]
+    return c
+
+
+def empeorados(x, sy, antes, ahora, dur):
+    """Lo que encajaba en su sitio con antes (L, cortes) y deja de encajar con ahora: [(desde, hasta) en s del doblaje]. x: la
+    pista doblada (mono a AR); sy: senales_montado del original. Un arreglo que arregla un trecho y estropea el de al lado no
+    se ve midiendo solo lo arreglado (1.4.40)."""
+    largo, paso = MONTADO_VENTANA
+    (La, ca), (Lb, cb) = antes, ahora
+    (ia, fa), (ib, fb) = limites(ca, La, dur), limites(cb, Lb, dur)
+    en = lambda ini, fin, L, t: next((l_ for l_, a, b in zip(L, ini, fin) if a <= t and t + largo <= b), None)
+    vs = [(float(t), en(ia, fa, La, t), en(ib, fb, Lb, t)) for t in np.arange(0.5, dur - largo - 0.5, paso / 2)]
+    vs = [v for v in vs if v[1] is not None and v[2] is not None and abs(v[1] - v[2]) > 0.1]
+    if not vs:
+        return []
+    pa, pb = (parecido_montado(x, sy, [v[0] + largo / 2 for v in vs], [v[j] for v in vs], largo) for j in (1, 2))
+    out = []
+    for (t, _, _), a, b in zip(vs, pa, pb):
+        if a >= EMPEORA_BIEN and a - b >= EMPEORA_BAJA:
+            if out and t - out[-1][1] <= paso:
+                out[-1][1] = t
+            else:
+                out.append([t, t])
+    return [(a, b + largo) for a, b in out if b > a]
+
+
+def repasar_trozos(x, y_golpes, L, cortes, dur, en_len, db, sy=None):
     """Los trozos del castellano que, montado como va a quedar, son de otro sitio (buscar_trozos), a donde encajan: lo que
     sobra antes (un silencio metido, metraje repetido) se quita, y donde falta castellano queda el hueco. Cada uno se queda
     solo si allí encajan los golpes claramente mejor. Devuelve (L, cortes, líneas del informe, movidos [(desde, hasta) en s
     del resultado, ya en su sitio, y lo que se apartaba en s], los que se quedan como estaban, como en buscar_trozos)."""
     L, cortes, lineas, movidos, quedan = list(L), list(cortes), [], [], []
     for a, b, d, n in buscar_trozos(montar(x.reshape(-1, 1), AR, 0.0, L, cortes, en_len, 0)[0][:, 0], y_golpes):
+        sy = sy or senales_montado(y_golpes)
         ini, fin = limites(cortes, L, dur)
         centro = (a + b) / 2
         i = min(range(len(L)), key=lambda k: max(ini[k] + L[k] - centro, centro - fin[k] - L[k], 0.0))
@@ -8667,34 +8821,22 @@ def repasar_trozos(x, y_golpes, L, cortes, dur, en_len, db):
                f"{'después' if d > 0 else 'antes'} ({n} ventanas seguidas)")
         Ln = desfase_mas_dicho(x, y_golpes, d0, d1, L[i] + d)
         Ln = L[i] + d if Ln is None or abs(Ln - L[i] - d) > 0.1 else Ln
-        en = lambda q: next((k for k in range(len(L)) if ini[k] <= q < fin[k]), len(L) - 1 if q > 0 else 0)
-        margen = TROZO_VENTANA[0]
-        lados = []
-        for lo, hi, entra in ((max(0.0, d0 - margen), d0 + margen / 2, True), (d1 - margen / 2, min(dur, d1 + margen), False)):
-            fuera = L[en(lo if entra else hi)]
-            if (lo <= 1.0 and entra) or (hi >= dur - 1.0 and not entra):
-                lados.append(None)
-                continue
-            antes, despues = (fuera, Ln) if entra else (Ln, fuera)
-            lo, hi = acotar_cambio(x, y_golpes, lo, hi, antes, despues)
-            quita = max(antes - despues, 0.0)
-            # (lo que se quita tiene que caber entre los dos lados: lo de en medio no va con ninguno)
-            falta = quita - (hi - lo)
-            if falta > 0:
-                lo, hi = max(0.0, lo - falta / 2), min(dur, hi + falta / 2)
-            lados.append(punto_entre(db, lo, hi, despues - antes))
+        lados = [borde_trozo(x, sy, L, cortes, ini, fin, dur, d_, Ln, entra, db) for d_, entra in ((d0, True), (d1, False))]
         if lados[0] is not None and lados[1] is not None and lados[1]["c"] - lados[0]["c"] < 5.0:
             lineas.append(que + ", pero no hay dónde cortarlo; se deja")
             quedan.append((a, b, d, n))
             continue
         nL, nc = poner_trecho(L, cortes, lados[0], lados[1], Ln, dur)
         gana = float(golpes_entre_dos(x, y_golpes, d0 + 4.0, d1 - 4.0, Ln, L[i]).sum())
-        if gana > ACOTAR_DUDA:
+        peor = empeorados(x, sy, (L, cortes), (nL, nc), dur)
+        if gana > ACOTAR_DUDA and not peor:
             L, cortes = nL, nc
             lineas.append(que + "; se lleva a su sitio")
             movidos.append((max(0.0, a + d), b + d, d))
         else:
-            lineas.append(que + ", pero los golpes no lo confirman; se deja")
+            lineas.append(que + (", pero los golpes no lo confirman; se deja" if not peor else
+                                 f", pero al moverlo se descoloca lo de al lado ({mmss(peor[0][0])}-{mmss(peor[0][1])} del "
+                                 "doblaje); se deja"))
             quedan.append((a, b, d, n))
     return L, cortes, lineas, movidos, quedan
 
@@ -8817,7 +8959,8 @@ def repasar_trechos(x, y_golpes, L, cortes, dur, en_len, db, sy=None):
         i = min(range(len(L)), key=lambda k: max(ini[k] + L[k] - centro, centro - fin[k] - L[k], 0.0))
         que = (f"Repaso del castellano montado: {mmss(t[0])}-{mmss(t[1])} del resultado, seguía {abs(t[2]):.0f} ms "
                f"{'adelantado' if t[2] > 0 else 'tarde'} ({t[3]} ventanas)")
-        Ln = desfase_mas_dicho(x, y_golpes, t[0] - L[i], t[1] - L[i], L[i], sesgo[0])
+        lejos = abs(t[2]) > MONTADO_BUSCA * 900
+        Ln = desfase_mas_dicho(x, y_golpes, t[0] - L[i], t[1] - L[i], L[i] + (t[2] / 1000 if lejos else 0.0), sesgo[0])
         if Ln is None:
             Ln = L[i] + t[2] / 1000
         d0, d1 = t[0] - L[i], t[1] - L[i]
@@ -8826,6 +8969,9 @@ def repasar_trechos(x, y_golpes, L, cortes, dur, en_len, db, sy=None):
         Ln = next((L[en(q)] for q in (d0 - largo, d1 + largo) if abs(L[en(q)] - Ln) <= 0.04), Ln)
         lados = []
         for lo, hi, entra in ((d0 - largo, d0 + largo / 2, True), (d1 - largo / 2, d1 + largo, False)):
+            if lejos:
+                lados.append(borde_trozo(x, sy, L, cortes, ini, fin, dur, d0 if entra else d1, Ln, entra, db))
+                continue
             fuera = L[en(lo if entra else hi)]
             if (lo <= 1.0 and entra) or (hi >= dur - 1.0 and not entra):
                 lados.append(None)
@@ -8840,7 +8986,7 @@ def repasar_trechos(x, y_golpes, L, cortes, dur, en_len, db, sy=None):
             continue
         nL, nc = poner_trecho(L, cortes, lados[0], lados[1], Ln, dur)
         nuevos = medir(nL, nc)
-        if malo(nuevos) <= malo(trechos) - 0.5 * (t[1] - t[0]):
+        if malo(nuevos) <= malo(trechos) - 0.5 * (t[1] - t[0]) and not empeorados(x, sy, (L, cortes), (nL, nc), dur):
             L, cortes, trechos = nL, nc, nuevos
             lineas.append(que + "; se lleva a su sitio")
         else:
@@ -8908,6 +9054,129 @@ def juntar_trozos_cerca(L, cortes, dur, aparte=()):
         nL.append(float(np.clip(centro, desde, hasta)))
     nc = [cortes[g[0] - 1] for g, _, _ in grupos[1:]]
     return nL, nc, de - len(nc)
+
+
+# Un corte puede estar unos segundos antes o después de donde salta el castellano (en el silencio más largo de por allí, o en
+# el corte de la guía), y lo de en medio va con el desfase del otro lado. Son 4-15 s, y la comprobación de lo montado, con
+# ventanas de 8 s y cuatro seguidas, no los ve: en los cuatro episodios del Hulk T2 medidos con la 1.4.39 había ocho así, y en
+# el 2x14 uno de 37 s. En ventanas de 3 s, lo que va con un lado se parece 0,8-0,9 con su desfase y casi nada con el del otro
+CORTE_ZONA = 60.0        # s a cada lado del corte en que se mira
+CORTE_SALTO = 0.05       # s: un salto menor no se nota de caer en otro sitio
+CORTE_PARECIDO = 0.5     # parecido (media de las tres señales) de una ventana para contar...
+CORTE_GANA = 0.15        # ...y lo que tiene que ganar un lado al otro
+CORTE_PIERDE = 2.0       # lo que pierde el corte donde está frente al mejor sitio (suma de parecidos) para moverlo
+CORTE_APURA = 4.0        # s que se puede apartar del mejor sitio, para caer en algo más callado...
+CORTE_CEDE = 1.0         # ...perdiendo esto como mucho
+CORTE_LEVE = 0.15        # s: por un salto menor, un corte que está en un silencio no se lleva a donde suena algo
+CORTE_SUENA = -35.0      # dB
+CORTE_TROZO = 4.0        # s: un trozo más corto entre dos que van igual, si nada dice que vaya a lo suyo, son dos cortes de más
+
+
+def repasar_cortes(x, sy, L, cortes, dur, db):
+    """Cada corte, donde salta el castellano: si lo de al lado va con el desfase del otro lado, se mueve hasta donde deja de
+    ir, al punto más callado de por allí y sin partir una frase. x: la pista doblada (mono a AR); sy: senales_montado del
+    original. Devuelve (L, cortes, líneas del informe, [(antes, ahora) en s del doblaje])."""
+    L, cortes, lineas, movidos = list(L), list(cortes), [], []
+    largo, paso = TROZO_BORDE
+    nivel = lambda t: float(db[max(0, int(t * 100) - 5):int(t * 100) + 6].mean())
+    for k, c in enumerate(cortes):
+        La, Lb, t0 = L[k], L[k + 1], c["c"]
+        if abs(Lb - La) < CORTE_SALTO or c.get("fijo"):
+            continue
+        ini, fin = limites(cortes, L, dur)
+        lo, hi = max(ini[k] + 0.5, t0 - CORTE_ZONA), min(fin[k + 1] - 0.5, t0 + CORTE_ZONA)
+        if hi - lo < 2 * largo:
+            continue
+        ts = np.arange(lo, hi, paso)
+        antes, luego = (parecido_montado(x, sy, ts, [l_] * len(ts), largo, min(ENCAJE_CERCA, abs(Lb - La) / 3)) for l_ in (La, Lb))
+        gana = np.where((np.maximum(antes, luego) >= CORTE_PARECIDO) & (np.abs(antes - luego) >= CORTE_GANA), antes - luego, 0.0)
+        suma = np.concatenate(([0.0], np.cumsum(gana)))         # (como acotar_cambio: antes del corte con La, después con Lb)
+        i = j = int(np.argmax(suma))
+        pierde = lambda t: float(suma.max() - suma[int(np.clip(np.searchsorted(ts, t), 0, len(ts)))])
+        if pierde(t0) < CORTE_PIERDE:
+            continue
+        while i > 0 and suma[i - 1] >= suma.max() - ACOTAR_DUDA / 2:
+            i -= 1
+        while j < len(ts) and suma[j + 1] >= suma.max() - ACOTAR_DUDA / 2:
+            j += 1
+        a = max(lo, lo + (i - 0.5) * paso)
+        b = min(hi, max(a + paso, lo + (j - 0.5) * paso))
+        if La - Lb > 0.3:
+            # (lo que se quita tiene que caber entre los dos lados)
+            falta = max(La - Lb - (b - a), 0.0)
+            nuevo = punto_entre(db, max(lo, a - falta / 2), min(hi, b + falta / 2), Lb - La)
+        else:
+            sitios = [t for t in np.arange(max(lo, a - CORTE_APURA), min(hi, b + CORTE_APURA), 0.1) if pierde(t) <= CORTE_CEDE]
+            habla = voz_silero_en(x, AR, a - CORTE_APURA - 1, b + CORTE_APURA + 1) or []
+            sitios = [t for t in sitios if not any(v0 - 0.05 < t < v1 + 0.05 for v0, v1 in habla)] or sitios
+            nuevo = punto_silencio(db, min(sitios or [(a + b) / 2], key=lambda t: nivel(t) + max(a - t, t - b, 0.0)), 0.3)
+        t1 = nuevo["c"]
+        if not lo <= t1 <= hi or pierde(t1) > pierde(t0) / 2:
+            continue
+        que = (f"Repaso de los cortes: el de {mmss(t0)} ({(Lb - La) * 1000:+.0f} ms), el castellano salta en {mmss(t1)}")
+        if abs(Lb - La) < CORTE_LEVE and nivel(t1) > max(CORTE_SUENA, nivel(t0) + 10):
+            lineas.append(que + ", pero ahí no hay silencio y el salto apenas se nota; se deja")
+            continue
+        otros = cortes[:k] + [nuevo] + cortes[k + 1:]
+        if empeorados(x, sy, (L, cortes), (L, otros), dur):
+            lineas.append(que + ", pero moverlo descoloca algo que estaba en su sitio; se deja")
+            continue
+        cortes = otros
+        movidos.append((t0, t1))
+        lineas.append(que + "; se lleva ahí")
+    i = 1
+    while movidos and i < len(L) - 1:
+        ini, fin = limites(cortes, L, dur)
+        if fin[i] - ini[i] < CORTE_TROZO and abs(L[i + 1] - L[i - 1]) <= 2 * TOLERANCIA_LARGOS[1] \
+                and any(abs(c["c"] - t) < 0.01 for c in cortes[i - 1:i + 1] for _, t in movidos):
+            ts, lado = np.arange(ini[i], fin[i] + 1e-6, paso), (L[i - 1] + L[i + 1]) / 2
+            suyo, otro = (parecido_montado(x, sy, ts, [l_] * len(ts), largo, min(ENCAJE_CERCA, abs(L[i] - lado) / 3))
+                          for l_ in (L[i], lado))
+            if float(np.where(np.maximum(suyo, otro) >= CORTE_PARECIDO, suyo - otro, 0.0).sum()) < CORTE_CEDE:
+                lineas.append(f"Repaso de los cortes: el trozo {mmss(ini[i])}-{mmss(fin[i])} no va a lo suyo; sobran sus cortes")
+                # (queda el más callado, por si los dos lados no van exactamente igual; si van igual, se junta después)
+                del cortes[i if nivel(cortes[i]["c"]) > nivel(cortes[i - 1]["c"]) else i - 1], L[i]
+                continue
+        i += 1
+    return L, cortes, lineas, movidos
+
+
+# Y lo que aun así quede suelto: un sonido de unos segundos que los graves y la voz ponen, muy claro, en otro sitio
+SUELTO_VENTANA = (4.0, 1.0)     # s de cada ventana y cada cuánto
+SUELTO_BUSCA = 1.0              # s a cada lado
+SUELTO_PARECIDO = (0.4, 0.6)    # de las subidas, y de los graves y de la voz
+SUELTO_GANA = 0.25              # lo que gana a donde está (mediana de las tres señales)
+SUELTO_SEGUIDAS = 3             # ventanas seguidas que dicen lo mismo (±20 ms)
+
+
+def sonidos_sueltos(z, sy, excluir=()):
+    """Los sonidos de pocos segundos del castellano montado z (mono a AR) que van CORTE_LEVE o más fuera de su sitio (sy:
+    senales_montado del original): [(desde, hasta, ms, ventanas)]; positivo: adelantado. comprobar_montado necesita más rato
+    para decirlo, y al lado de un minuto sin nada en común pueden ser la única pista de que va mal entero."""
+    largo, paso = SUELTO_VENTANA
+    fin = min(len(z), len(sy[0])) / AR
+    ts = [float(t) for t in np.arange(SUELTO_BUSCA + 0.5, fin - largo - SUELTO_BUSCA - 0.5, paso)
+          if not any(t < e1 and t + largo > e0 for e0, e1 in excluir)]
+    if not ts:
+        return []
+    curvas = [curvas_envolvente(a, b, [(t, 0.0) for t in ts], largo, SUELTO_BUSCA) for a, b in zip(senales_montado(z), sy)]
+    ms = np.arange(curvas[0][0].shape[1]) - curvas[0][0].shape[1] // 2
+    aqui = np.abs(ms) <= 50
+    grupos = []
+    for i, t in enumerate(ts):
+        k = np.array([pk[i] for _, pk in curvas])
+        if not np.isfinite(k).all() or k.max() - k.min() > MONTADO_ACUERDO:
+            continue
+        mas = np.array([C[i].max() for C, _ in curvas])
+        gana = float(np.median(mas - np.array([C[i][aqui].max() for C, _ in curvas])))
+        d = float(np.median(k))
+        if mas[0] < SUELTO_PARECIDO[0] or mas[1:].min() < SUELTO_PARECIDO[1] or gana < SUELTO_GANA or abs(d) < CORTE_LEVE * 1000:
+            continue
+        if grupos and t - grupos[-1][1] <= 2 * paso and abs(d - grupos[-1][2]) <= 20:
+            grupos[-1][1], grupos[-1][3] = t, grupos[-1][3] + 1
+        else:
+            grupos.append([t, t, d, 1])
+    return [(a, b + largo, d, n) for a, b, d, n in grupos if n >= SUELTO_SEGUIDAS]
 
 
 def quitar_cortes_de_mas(x, sy, L, cortes, dur, en_len):
@@ -14435,7 +14704,9 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
     # (repasar_trechos)
     if contraste is not None and contraste["estado"] != "sin_medida" and y_golpes is not None and curva is None:
         t_c = time.time()
-        L, cortes, lineas_rep, movidos, de_otro_sitio = repasar_trozos(x_contraste, y_golpes, L, cortes, dur_es, en_len, dame_db())
+        sy_montado = senales_montado(y_golpes)
+        L, cortes, lineas_rep, movidos, de_otro_sitio = repasar_trozos(x_contraste, y_golpes, L, cortes, dur_es, en_len, dame_db(),
+                                                                       sy_montado)
         for linea in lineas_rep:
             p(linea)
         for a_, b_, d in movidos:
@@ -14443,8 +14714,11 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
             avisos_contraste.append(f"{mmss(a_)}-{mmss(b_)}: el castellano iba {cuanto} s "
                                     f"{'adelantado' if d > 0 else 'tarde'} dentro del doblaje (descolocado, no es otra "
                                     "mezcla) y se ha llevado a su sitio; conviene escucharlo")
-        sy_montado = senales_montado(y_golpes)
-        L, cortes, lineas_rep = quitar_rachas(x_contraste, sy_montado, L, cortes, dur_es)
+        L_r, cortes_r, lineas_rep = quitar_rachas(x_contraste, sy_montado, L, cortes, dur_es)
+        if lineas_rep and empeorados(x_contraste, sy_montado, (L, cortes), (L_r, cortes_r), dur_es):
+            lineas_rep = ["Racha de cortes: quitarlos descoloca algo que ya estaba en su sitio; se dejan"]
+        else:
+            L, cortes = L_r, cortes_r
         for linea in lineas_rep:
             p(linea)
         L, cortes, lineas_rep = repasar_trechos(x_contraste, y_golpes, L, cortes, dur_es, en_len, dame_db(), sy_montado)
@@ -14455,6 +14729,19 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
             if juntados:
                 p(f"Menos cortes: {juntados} de los {len(cortes) + juntados} eran por diferencias que no se notan; esos trozos van "
                   f"juntos, ninguno a más de {TOLERANCIA_TROZOS * 1000:.0f} ms de su sitio")
+            # y los que quedan, cada uno donde salta el castellano; si así dos se juntan, lo de en medio no era nada
+            L, cortes, lineas_rep, movidos_c = repasar_cortes(x_contraste, sy_montado, L, cortes, dur_es, dame_db())
+            for linea in lineas_rep:
+                p(linea)
+            if movidos_c:
+                L, cortes, de_mas = quitar_cortes_de_mas(x_contraste, sy_montado, L, cortes, dur_es, en_len)
+                if de_mas:
+                    juntados += de_mas
+                    p(f"Menos cortes: con los cortes en su sitio, sobra{'n' if de_mas > 1 else ''} {de_mas}")
+        # (un aviso de «puede estar en cualquier punto» de un corte que ya no está ahí no dice nada)
+        for _, _, c_ in contraste.get("dudas", ()):
+            if not any(abs(q["c"] - c_) < 0.05 for q in cortes):
+                avisos_contraste = [a_ for a_ in avisos_contraste if not a_.startswith(f"corte {mmss(c_)}: el cambio de desfase ")]
         CRONO["contraste"] = CRONO.get("contraste", 0.0) + time.time() - t_c
     if correcciones:        # a mano, sobre lo medido (leer_correcciones); los cortes nuevos, en un silencio
         if db is None:
@@ -14716,11 +15003,14 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         y_ver = None
         CRONO["contraste"] = CRONO.get("contraste", 0.0) + time.time() - t_c
     # y todo el castellano montado, trecho a trecho, tenga quien lo tenga colocado (comprobar_montado)
-    montado, x_mont = None, x_contraste if x_contraste is not None else (None if video else x_sin_guia)
+    montado, sueltos_m, x_mont = None, [], x_contraste if x_contraste is not None else (None if video else x_sin_guia)
     if x_mont is not None and y_golpes is not None and curva is None:
         t_c = time.time()
         z_mont = montar(x_mont.reshape(-1, 1), AR, 0.0, L, cortes, en_len, 0)[0][:, 0]
         montado = comprobar_montado(z_mont, sy_montado or y_golpes, excl_rellenos)
+        # (lo que ya dice un trecho no se repite)
+        sueltos_m = [q for q in sonidos_sueltos(z_mont, sy_montado or senales_montado(y_golpes), excl_rellenos)
+                     if not any(q[0] < b1 and a1 < q[1] for a1, b1, *_ in montado["trechos"])]
         if de_otro_sitio is None:       # (si no se ha mirado ya antes de montar)
             de_otro_sitio = buscar_trozos(z_mont, y_golpes, excl_rellenos)
         z_mont = None
@@ -14838,7 +15128,7 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
         elif not montado["trechos"]:
             # (con algún tramo por revisar, no se dice que todo está en su sitio: el Hulk 2x12 lo decía a la vez que avisaba
             # de 169 y 240 ms; 1.4.39)
-            quedan = len(residuos) + len(de_otro_sitio or ())
+            quedan = len(residuos) + len(de_otro_sitio or ()) + len(sueltos_m)
             p("Comprobación del castellano montado: en su sitio en "
               + (f"lo que se puede medir salvo {quedan} trecho(s), en los avisos" if quedan else
                  "todo lo que se puede medir") + f" ({cuanto_m}, {montado['n']} ventanas)")
@@ -14849,6 +15139,11 @@ def sincronizar(es_path, en_path, out_path, sub_path=None, pista=None, guia=None
             p(f"  {mmss(a0)}-{mmss(a1)} del resultado: {abs(d):.0f} ms {'adelantado' if d > 0 else 'tarde'} ({n} ventanas)")
             # (si ya lo dice el aviso de un tramo que lo cubre casi entero, hacia el mismo lado, no se repite)
             if not any(min(a1, b1) - max(a0, b0) >= 0.8 * (a1 - a0) and d * m > 0 for b0, b1, m in residuos):
+                avisos.append(f"{mmss(a0)}-{mmss(a1)}: el castellano queda {abs(d):.0f} ms "
+                              f"{'adelantado' if d > 0 else 'tarde'} del original (desfase residual, contrastado con él)")
+        for a0, a1, d, n in sueltos_m:
+            p(f"  {mmss(a0)}-{mmss(a1)} del resultado: un sonido suelto, {abs(d):.0f} ms {'adelantado' if d > 0 else 'tarde'}")
+            if not any(a0 < b1 and b0 < a1 for b0, b1, _ in residuos):
                 avisos.append(f"{mmss(a0)}-{mmss(a1)}: el castellano queda {abs(d):.0f} ms "
                               f"{'adelantado' if d > 0 else 'tarde'} del original (desfase residual, contrastado con él)")
         if montado["sin_medida"]:

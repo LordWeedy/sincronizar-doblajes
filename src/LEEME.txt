@@ -569,6 +569,19 @@ Desde la 1.4.39:
 - Varios cortes seguidos que da la versión original del archivo y el castellano no (una cabecera
   remontada) se quitan si todo su sonido encaja con un solo desfase ("Racha de cortes: ...").
 - Un tramo que se aparta según unas pocas ventanas solo se avisa si la comprobación lo confirma.
+Desde la 1.4.40:
+- Al llevar un trozo a su sitio, dónde empieza y dónde acaba se busca cada medio segundo con las tres
+  señales, comparando con cómo estaba cada punto de alrededor. Antes podía llevarse también unos segundos
+  de los lados que ya estaban bien.
+- Ningún arreglo de estos se queda si descoloca algo que ya estaba en su sitio.
+- La comprobación del castellano montado mira hasta 4 s a cada lado (antes, 1,5) donde no encuentra nada
+  parecido cerca.
+- Cada corte se comprueba con ventanas de 3 s: si lo de al lado va con el desfase del otro lado, el corte
+  se lleva a donde salta el castellano, al punto más callado de por allí. Si el salto es menor de 150 ms y
+  allí no hay silencio, se deja. Si con el corte en su sitio un trozo se queda en nada, sobran sus dos cortes.
+- Cuando la versión original que trae el doblaje tiene un corte y el castellano cambia de sitio en otro punto,
+  cada cosa va en el suyo (antes, las dos en el corte de la original).
+- Si tras todo eso queda un sonido de unos segundos claramente fuera de su sitio, el informe lo avisa.
 El aviso de que el castellano no iba a la par dice ahora lo que es: que el castellano y la versión
 original que trae el archivo no van a la par entre ellos (no que el castellano vaya mal con su
 imagen, que puede ir bien).

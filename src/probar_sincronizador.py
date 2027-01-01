@@ -12,7 +12,7 @@ a una carpeta temporal que se borra al final (con --conservar se deja, para mira
 algún caso falla."""
 import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.39'
+VERSION = '1.4.40'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 os.environ["SYNC_MASTER_INFORMES"] = ""       # (las pruebas no dejan copias de sus informes)
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
@@ -3447,6 +3447,35 @@ def pruebas_sueltas(carpeta=CARPETA):
         fallos.append(f"revienta ({type(e).__name__}: {e})")
     out.append(("contraste_acotar_cambio", "el corte entre dos trozos del contraste va donde el castellano cambia de verdad de "
                 "desfase, no en el silencio más largo del hueco", fallos))
+    # (1.4.40; El increíble Hulk 2x14: 75 s a 0,23 s de su sitio) la guía tiene un corte y el castellano salta 0,2 s en otro
+    # punto, con casi nada en común entre los dos: el salto va donde lo dicen los golpes y el corte de la guía se queda. Con
+    # el salto después del corte y antes; y si salta justo en el corte de la guía, no se pone ninguno más
+    fallos = []
+    try:
+        for semilla_g in (7, 23):
+            for caso_g, corte_g, sin_g in (("salta después", 105.0, (106.0, 145.0)), ("salta antes", 195.0, (155.0, 194.0)),
+                                           ("salta en el corte", 150.1, None)):
+                x_g, y_g = castellano_suelto(0.0, semilla_g)
+                if sin_g:
+                    a_g, b_g = (int(q * sd.AR) for q in sin_g)
+                    x_g[a_g:b_g] = castellano_suelto(0.0, semilla_g + 100)[0][a_g:b_g]
+                # (la guía: 0,1 s de más en el original desde su corte; el castellano los lleva también)
+                i_g = int(corte_g * sd.AR)
+                x_g = np.concatenate([x_g[:i_g], x_g[i_g + int(0.1 * sd.AR):]])
+                dur_g, db_g = len(x_g) / sd.AR, np.full(30000, -60.0)
+                nL, nc, _ = sd.contrastar_doblada(x_g, y_g, [0.0, 0.1], [sd.corte_exacto(db_g, corte_g)], dur_g, lambda: db_g, True)
+                ini_g, fin_g = sd.limites(nc, nL, dur_g)
+                for t in (60.0, 100.0, 120.0, 147.0, 153.0, 180.0, 200.0, 250.0):
+                    esp_g = 0.1 * (t > corte_g) + 0.2 * (t > 150.0)
+                    va_g = next(l_ for l_, a_, b_ in zip(nL, ini_g, fin_g) if a_ <= t < b_)
+                    if abs(va_g - esp_g) > 0.02:
+                        fallos.append(f"{caso_g}, semilla {semilla_g}: en {t:.0f} s va a {va_g:+.2f} (se esperaba {esp_g:+.2f})")
+                if len(nc) != (2 if sin_g else 1):
+                    fallos.append(f"{caso_g}, semilla {semilla_g}: {len(nc)} cortes, en {[round(c['c'], 1) for c in nc]} s")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("contraste_corte_de_la_guia", "si el castellano salta lejos del corte de la guía, el salto va en su sitio y no en "
+                "ese corte", fallos))
     # (1.4.38; El increíble Hulk 2x13: 4 minutos 0,4 s adelantados salían solo como «escúchalo») la comprobación del
     # castellano montado: con la segunda mitad sin corregir (0,2 s adelantada) lo dice, con sus segundos; bien montado, no
     # dice nada; y si no comparte nada con el original, que no se ha podido comprobar
@@ -3559,6 +3588,100 @@ def pruebas_sueltas(carpeta=CARPETA):
         fallos.append(f"revienta ({type(e).__name__}: {e})")
     out.append(("trozo_de_otro_sitio", "un trozo del castellano varios segundos fuera de su sitio (un silencio metido) se lleva a "
                 "donde encaja en todo el original; una música que se repite, no", fallos))
+    # (1.4.40; El increíble Hulk 2x08: un trozo de 30 s a 1,75 s de su sitio; al llevarlo a él, la 1.4.39 se llevaba también los
+    # 8 s de antes, que iban a 40 ms del suyo, y los 13 de después, hasta el corte siguiente: 1,8 s tarde y sin avisar) el
+    # castellano va a 0 hasta el 100, a 1,75 hasta el 130, a 0 hasta el 143 y a -0,25 después: solo se mueve lo suyo
+    fallos = []
+    try:
+        x_b, y_b = castellano_suelto(0.0, 11)
+        y_b = np.concatenate([y_b[:150 * sd.AR], y_b[int(150.2 * sd.AR):], np.zeros(int(0.2 * sd.AR), np.float32)])
+        def con_saltos(partes):
+            """El mismo castellano, cada trozo [(hasta, desfase de verdad en s)] con el suyo."""
+            sale, a_ = np.zeros_like(x_b), 0
+            for b_, d_ in partes:
+                b_ = int(b_ * sd.AR)
+                sale[a_:b_] = x_b[np.clip(np.arange(a_, b_) + int(round(d_ * sd.AR)), 0, len(x_b) - 1)]
+                a_ = b_
+            return sale
+        corte_b = lambda c: dict(c=c, q0=c - 0.05, q1=c + 0.05, suelo=-60.0)
+        roto_b = con_saltos([(100.0, 0.0), (130.0, 1.75), (143.0, 0.0), (300.0, -0.25)])
+        nL, nc, lin_b, mov_b, _ = sd.repasar_trozos(roto_b, y_b, [0.04, 0.0, -0.25], [corte_b(102.0), corte_b(143.0)], 300.0, 300.0,
+                                                    sd.niveles_db(roto_b.reshape(-1, 1), sd.AR))
+        ini_b, fin_b = sd.limites(nc, nL, 300.0)
+        for t, esp_b in ((90.0, 0.04), (96.0, 0.04), (104.0, 1.75), (126.0, 1.75), (134.0, 0.0), (140.0, 0.0), (160.0, -0.25)):
+            va_b = next((l_ for l_, a_, b_ in zip(nL, ini_b, fin_b) if a_ <= t < b_), None)
+            if va_b is None or abs(va_b - esp_b) > 0.03:
+                fallos.append(f"en {t:.0f} s va a {va_b} (se esperaba {esp_b:+.2f}; {lin_b})")
+        # lo que ya estaba en su sitio y se estropea al mover se ve (y moverlo bien no es estropear); ventanas de 8 s: unos segundos
+        # de margen
+        sy_b = sd.senales_montado(y_b)
+        antes_b = ([0.0, -0.25], [corte_b(143.0)])
+        mal_b = sd.empeorados(roto_b, sy_b, antes_b, ([0.0, 1.75, -0.25], [corte_b(100.0), corte_b(143.0)]), 300.0)
+        if len(mal_b) != 1 or not (125.0 <= mal_b[0][0] <= 133.0 and 140.0 <= mal_b[0][1] <= 143.5):
+            fallos.append(f"lo estropeado del 130 al 143 sale como {mal_b}")
+        bien_b = sd.empeorados(roto_b, sy_b, antes_b, ([0.0, 1.75, 0.0, -0.25], [corte_b(c) for c in (100.0, 130.0, 143.0)]), 300.0)
+        if bien_b:
+            fallos.append(f"bien movido, dice que estropea {bien_b}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("bordes_del_trozo", "al llevar un trozo a su sitio se mueve solo él: lo de antes y lo de después que ya estaba bien "
+                "se queda, y si algo se estropeara se vería", fallos))
+    # (1.4.40; el mismo episodio) 16 s a 1,8 s de su sitio: la comprobación de lo montado solo miraba a 1,5 s. Se ve y se
+    # corrige; una base que se repite cada 2,5 s, igual de parecida allí, no
+    fallos = []
+    try:
+        lejos_b = con_saltos([(100.0, 0.0), (116.0, -1.8), (300.0, 0.0)])
+        dice_b = sd.comprobar_montado(lejos_b, y_b)["trechos"]
+        if len(dice_b) != 1 or abs(dice_b[0][2] + 1800) > 25 or not 97 < dice_b[0][0] < 106:
+            fallos.append(f"16 s a 1,8 s, dice {dice_b}")
+        nL, nc, lin_b = sd.repasar_trechos(lejos_b, y_b, [0.0], [], 300.0, 300.0, np.full(30000, -60.0))
+        ini_b, fin_b = sd.limites(nc, nL, 300.0)
+        for t, esp_b in ((90.0, 0.0), (108.0, -1.8), (125.0, 0.0)):
+            va_b = next((l_ for l_, a_, b_ in zip(nL, ini_b, fin_b) if a_ <= t < b_), None)
+            if va_b is None or abs(va_b - esp_b) > 0.03:
+                fallos.append(f"corregido, en {t:.0f} s va a {va_b} (se esperaba {esp_b:+.2f}; {lin_b})")
+        base = lambda v: np.concatenate([v[:100 * sd.AR], np.tile(v[100 * sd.AR:int(102.5 * sd.AR)], 8), v[120 * sd.AR:]])
+        dice_b = sd.comprobar_montado(base(x_b), base(y_b))["trechos"]
+        if dice_b:
+            fallos.append(f"una base que se repite sale como {dice_b}")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("montado_lejos", "un trecho de pocos segundos a 1,8 s de su sitio también se ve en la comprobación de lo montado, y se "
+                "corrige; una base que se repite, no", fallos))
+    # (1.4.40; El increíble Hulk 2x12, 2x13 y 2x14: 4-37 s al lado de un corte con el desfase del otro lado, porque el corte no
+    # estaba donde salta el castellano) saltos de 0,25 en el 100 y de -0,5 en el 200, con los cortes 6 s antes y 8 después: van
+    # a su sitio. Ya en su sitio, sin sonido en común, o si es poco salto y allí no hay silencio, no se tocan. Y lo que quede
+    # suelto se dice
+    fallos = []
+    try:
+        roto_b, sy_b = con_saltos([(100.0, 0.0), (200.0, 0.25), (300.0, -0.25)]), sd.senales_montado(y_b)
+        leve_b = con_saltos([(100.0, 0.0), (300.0, 0.1)])
+        ruido_b = np.random.default_rng(3).standard_normal(len(y_b)).astype(np.float32) * 0.1
+        plano_b, suena_b = np.full(30000, -60.0), np.full(30000, -20.0)
+        suena_b[9300:9500] = -60.0
+        for nombre_b, x_, L_, donde_b, db_b, esp_b in (
+                ("mal puestos", roto_b, [0.0, 0.25, -0.25], (94.0, 208.0), plano_b, (100.0, 200.0)),
+                ("en su sitio", roto_b, [0.0, 0.25, -0.25], (100.0, 200.0), plano_b, (100.0, 200.0)),
+                ("sin nada en común", ruido_b, [0.0, 0.25, -0.25], (94.0, 208.0), plano_b, (94.0, 208.0)),
+                ("salto leve sin silencio", leve_b, [0.0, 0.1], (94.0,), suena_b, (94.0,)),
+                ("salto leve con silencio", leve_b, [0.0, 0.1], (94.0,), plano_b, (100.0,))):
+            _, nc, lin_b, mov_b = sd.repasar_cortes(x_, sy_b, L_, [corte_b(c) for c in donde_b], 300.0, db_b)
+            if any(abs(c["c"] - e_) > 1.6 for c, e_ in zip(nc, esp_b)) or bool(mov_b) != (donde_b != esp_b):
+                fallos.append(f"{nombre_b}: los cortes quedan en {[round(c['c'], 1) for c in nc]} (se esperaba {esp_b}; {lin_b})")
+        # (un trozo de 30 s con un desfase que no es el suyo, entre dos que van igual: al poner el primer corte no queda nada)
+        nL, nc, lin_b, _ = sd.repasar_cortes(con_saltos([(300.0, 0.0)]), sy_b, [0.0, -0.13, 0.01], [corte_b(110.0), corte_b(140.0)],
+                                             300.0, plano_b)
+        if len(nL) != 2 or len(nc) != 1:
+            fallos.append(f"un trozo que sobra deja {len(nc)} cortes, en {[round(c['c'], 1) for c in nc]} ({lin_b})")
+        suelto_b = sd.sonidos_sueltos(con_saltos([(100.0, 0.0), (107.0, 0.25), (300.0, 0.0)]), sy_b)
+        if len(suelto_b) != 1 or abs(abs(suelto_b[0][2]) - 250) > 20 or not 98 <= suelto_b[0][0] <= 103:
+            fallos.append(f"7 s a 0,25 s de su sitio salen como {suelto_b}")
+        if sd.sonidos_sueltos(con_saltos([(300.0, 0.03)]), sy_b):
+            fallos.append("a 30 ms de su sitio dice que hay algo suelto")
+    except Exception as e:
+        fallos.append(f"revienta ({type(e).__name__}: {e})")
+    out.append(("cortes_donde_salta", "un corte a unos segundos de donde salta el castellano se lleva a su sitio, y si queda algo "
+                "suelto se dice; bien puesto o sin sonido en común, no se toca", fallos))
     # (1.4.39; El increíble Hulk 2x14: seis trozos de 3-25 s en un minuto, a desfases que daba la guía y el castellano no)
     # una racha de trozos cortos con el sonido seguido: un solo desfase, sin cortes; si el castellano salta de verdad, no
     fallos = []
