@@ -10,9 +10,9 @@ reparten: son los del autor). Sin ella, --sin-videos pasa solo las pruebas suelt
 nada; las que necesitan un vídeo se saltan). Tarda unos minutos (vídeos de 1-4 min en SD). Los archivos fabricados van
 a una carpeta temporal que se borra al final (con --conservar se deja, para mirar un fallo). Termina con código 1 si
 algún caso falla."""
-import argparse, ast, builtins, json, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, ast, builtins, contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, time
 
-VERSION = '1.4.40'
+VERSION = '1.4.41'
 AQUI = os.path.dirname(os.path.abspath(__file__))
 os.environ["SYNC_MASTER_INFORMES"] = ""       # (las pruebas no dejan copias de sus informes)
 MOTOR = os.path.join(AQUI, "sincronizar_doblaje.py")
@@ -1155,7 +1155,8 @@ def subs_voz_predeterminada(sd, np):
                 continue
             visto, antes = {}, sd.preparar_subtitulo
 
-            def falso(src, mapa, refs, t_audio, defecto, nombre_s, datos=None, duracion=None, preferida=None):
+            def falso(src, mapa, refs, t_audio, defecto, nombre_s, datos=None, duracion=None, preferida=None,
+                      voces_res=None):
                 visto.update(claves=list(refs), preferida=preferida)
                 return b"", 0, [], []
             try:
@@ -1451,6 +1452,418 @@ def imagen_parcial_sueltas():
     return out
 
 
+def velocidad_cercana_cortes(sd, np):
+    """Cambios de plano de un doblaje a 25/26 del original, con uno de cada cinco perdidos, otros tantos falsos y sus
+    tiempos bailando: a 0,96 coinciden casi todos los minutos, pero con un parecido flojo (0,49; el de verdad, 0,52)."""
+    from fractions import Fraction
+    if not hasattr(sd, "velocidad_cercana"):
+        return ["no busca la velocidad cerca de una conversión"]
+    azar = np.random.default_rng(3)
+    te = np.sort(azar.uniform(0, 1300, 650))
+    se = azar.uniform(0.35, 1.0, len(te))
+    quedan = azar.random(len(te)) > 0.2
+    tm = np.concatenate([te[quedan] * 26 / 25 + 3.0 + azar.normal(0, 0.02, quedan.sum()), azar.uniform(0, 1340, 150)])
+    gm = sd.senal_cortes(tm, np.concatenate([se[quedan], azar.uniform(0.35, 1.0, 150)]))
+
+    def medida(v):
+        return sd.coherencia_video(sd.ventanas_video(gm, sd.senal_cortes(te / float(v), se)))
+    med = {v: medida(v) for v in [Fraction(1)] + sd.VELOCIDADES}
+    r = sd.velocidad_cercana(gm, te, se, med, Fraction(1), medida)
+    fallos = [] if r and abs(float(r[0]) - 25 / 26) < 0.0005 else [f"da {float(r[0]) if r else None}, no 0,9615"]
+    # lo mismo con 8 huecos (una descarga incompleta): menos minutos enteros, y ni una décima mejor que a 0,96
+    huecos = [(70, 40), (200, 60), (380, 45), (560, 70), (700, 30), (860, 80), (1010, 40), (1150, 50)]
+    tr, sr = tm.copy(), np.concatenate([se[quedan], azar.uniform(0.35, 1.0, 150)])
+    dentro = np.zeros(len(tr), bool)
+    for a, largo in huecos:
+        dentro |= (tm >= a) & (tm < a + largo)
+        tr -= np.where(tm >= a + largo, largo, 0)
+    gm = sd.senal_cortes(np.sort(tr[~dentro]), sr[~dentro][np.argsort(tr[~dentro])])
+    med = {v: medida(v) for v in [Fraction(1)] + sd.VELOCIDADES}
+    r = sd.velocidad_cercana(gm, te, se, med, Fraction(1), medida)
+    if not r or abs(float(r[0]) - 25 / 26) > 0.0005:
+        fallos.append(f"con huecos da {float(r[0]) if r else None}, no 0,9615")
+    otro = np.sort(azar.uniform(0, 1340, 700))
+    gm = sd.senal_cortes(otro, azar.uniform(0.35, 1.0, len(otro)))
+    med = {v: medida(v) for v in [Fraction(1)] + sd.VELOCIDADES}
+    r = sd.velocidad_cercana(gm, te, se, med, Fraction(1), medida)
+    return fallos + ([f"con otro episodio da {float(r[0])}"] if r else [])
+
+
+def velocidad_barrida_saltos(sd, np):
+    """Un doblaje a 25/26 con un salto de -0,13 s cada 165 s: el barrido lo reparte como deriva (0,9622) y la velocidad es
+    la de dentro de cada trozo."""
+    if not hasattr(sd, "velocidad_barrida"):
+        return ["la velocidad del barrido no se afina por trozos"]
+    azar = np.random.default_rng(4)
+    te = np.sort(azar.uniform(0, 1300, 600))
+    se = azar.uniform(0.35, 1.0, len(te))
+    tm = te * 26 / 25 + 3.0
+    tm = tm - 0.13 * np.floor(tm / 165) + azar.normal(0, 0.01, len(te))
+    gm = sd.senal_cortes(tm, se)
+
+    def medida(v):
+        return sd.coherencia_video(sd.ventanas_video(gm, sd.senal_cortes(te / float(v), se)))
+    s1 = medida(1)[1]
+    r = sd.velocidad_barrida(gm, te, se, medida, lambda m: m[0] >= 3 and m[1] >= 0.6 * m[0] and m[1] >= s1 + 1.0)
+    return [] if r and abs(float(r[0]) * 26 / 25 - 1) < 0.0002 else [f"da {float(r[0]) if r else None}, no 0,9615"]
+
+
+def subtitulo_a_la_voz(sd, np):
+    """Un subtítulo 0,5 s adelantado hasta el minuto 10 y 0,4 s atrasado después: cada tramo va a la voz, sin líneas
+    pisadas; en su sitio, o con las voces de otro episodio, no se mueve."""
+    if not hasattr(sd, "afinar_subtitulo"):
+        return ["no lleva los subtítulos a las voces"]
+
+    def habla(semilla):
+        azar, t, v = np.random.default_rng(semilla), 5.0, []
+        while t < 1290:
+            largo = azar.uniform(0.6, 4.0)
+            v.append((t, t + largo))
+            t += largo + (azar.uniform(0.15, 1.2) if azar.random() < 0.7 else azar.uniform(2, 12))
+        return np.array(v)
+    voz = habla(1)
+    azar = np.random.default_rng(2)
+    # (la otra pista: lo mismo dicho por otros, con sus diferencias; el subtítulo entra 0,1 s antes y sale 0,3 después)
+    otra = voz + azar.normal(0, 0.15, voz.shape)
+    sub = voz + np.array([-0.1, 0.3])
+    sub[:-1, 1] = np.minimum(sub[:-1, 1], sub[1:, 0] - 0.02)
+    mapa = dict(pre=0.0, k=0.0, L=[0.0], inicios=[0.0], fines=[1e12], vel=[1, 1])
+    fallos = []
+    corrido = sub + np.where(sub[:, :1] < 600, -0.5, 0.4)
+    corrido[:-1, 1] = np.minimum(corrido[:-1, 1], corrido[1:, 0] - 0.02)
+    srt = sd.escribir_srt([dict(s=a, e=b, resto=b"", texto=[b"Hola"]) for a, b in corrido], b"")
+    viejo = sd.medir_subtitulo
+    sd.medir_subtitulo = lambda iv, refs, preferida=None: dict(ref="original", identidad=True, sin_desfase=20, total=21,
+                                                               ventanas=[(60.0 * i, 0.0, 0.5) for i in range(21)],
+                                                               cadena=np.ones(21, bool), a=1, n=21)
+    try:
+        curva = np.zeros(1300 * sd.FR_VOZ, np.float32)
+        for a, b in voz:
+            curva[int(a * sd.FR_VOZ):int(b * sd.FR_VOZ)] = 1
+        datos, _, informe, _ = sd.preparar_subtitulo("s.srt", mapa, {"original": dict(v=curva, t0=0.0, escala=1.0)}, 0.0,
+                                                     "original", "s.srt", datos=srt, voces_res=[voz, otra])
+    finally:
+        sd.medir_subtitulo = viejo
+    r = np.array([(e["s"], e["e"]) for e in sd.leer_srt(datos)[0]])
+    if len(r) != len(voz):
+        return [f"{len(r)} líneas de {len(voz)}"]
+    fuera = np.abs(r[:, 0] - sub[:, 0])
+    fuera[np.abs(sub[:, 0] - 600) < 15] = 0         # (en el salto mismo, una línea puede ir con el de al lado)
+    if fuera.max() > 0.12:
+        fallos.append(f"líneas a {fuera.max():.2f} s de su voz ({'; '.join(informe)})")
+    if (r[:-1, 1] > r[1:, 0] + 0.002).any():
+        fallos.append("líneas que se pisan")
+    for como, iv, v in (("en su sitio", sub, [voz, otra]), ("con otro episodio", sub, [habla(7), habla(8)])):
+        mueve, tramos = sd.afinar_subtitulo(iv, v)
+        if tramos:
+            fallos.append(f"{como}, lo mueve: {tramos}")
+    return fallos
+
+
+def roto_recolocado(sd, np):
+    """Un doblaje al que le faltan 0,7 s de audio al 1:40 y 0,8 s más al 3:20 (descarga incompleta): cada trozo vuelve a
+    su sitio; entero, no se toca."""
+    if not hasattr(sd, "recolocar_roto"):
+        return ["no recoloca un archivo dañado"]
+    AR, azar = sd.AR, np.random.default_rng(5)
+    y = (azar.normal(0, 0.002, 300 * AR)).astype(np.float32)
+    for t0 in azar.uniform(0, 299, 900):
+        n = int(azar.uniform(0.03, 0.2) * AR)
+        a = int(t0 * AR)
+        golpe = azar.normal(0, azar.uniform(0.05, 0.4), n) * np.exp(-np.arange(n) / (n / 3))
+        y[a:a + n] += golpe[:len(y) - a].astype(np.float32)
+    x = np.concatenate([y[:100 * AR], y[int(100.7 * AR):int(200.7 * AR)], y[int(201.5 * AR):]])
+    niveles = lambda s: lambda: 20 * np.log10(np.sqrt((s[:len(s) // 80 * 80].reshape(-1, 80) ** 2).mean(1)) + 1e-6)
+    L, cortes, partes = sd.recolocar_roto(x, y, [0.0], [], len(x) / AR, niveles(x), lambda *a: None)
+    fallos = []
+    if len(L) != 3 or any(abs(a - b) > 0.04 for a, b in zip(L, (0.0, 0.7, 1.5))):
+        fallos.append("tramos a " + ", ".join(f"{v:.2f}" for v in L) + " s, no 0,00, 0,70 y 1,50")
+    L, cortes, partes = sd.recolocar_roto(y, y, [0.0], [], len(y) / AR, niveles(y), lambda *a: None)
+    return fallos + ([f"entero, lo mueve: {L}"] if L != [0.0] or cortes else [])
+
+
+def golpes_sueltos(sd, np, azar, dur, cuantos):
+    """Un sonido de `dur` s lleno de golpes sueltos, y una función (donde, dur) que da otro con los mismos golpes
+    puestos en donde(t) (None: ese no)."""
+    AR, golpes = sd.AR, []
+    for t in np.sort(azar.uniform(0, dur - 1, cuantos)):
+        n = int(azar.uniform(0.03, 0.2) * AR)
+        golpes.append((t, (azar.normal(0, azar.uniform(0.05, 0.4), n) * np.exp(-np.arange(n) / (n / 3))).astype(np.float32)))
+
+    def sonido(donde, dur):
+        x = azar.normal(0, 0.002, int(dur * AR)).astype(np.float32)
+        for t, g in golpes:
+            d = donde(t)
+            a = -1 if d is None else int(d * AR)
+            if 0 <= a < len(x):
+                x[a:a + len(g)] += g[:len(x) - a]
+        return x
+    return sonido(lambda t: t, dur), sonido
+
+
+def roto_escena_corta(sd, np):
+    """En un archivo dañado, dos escenas de 11 s en otro orden que van 0,8 s más allá de donde las pone la imagen: la primera
+    con 3 s de la de antes pegados y la segunda con 30 s detrás que no son de ningún sitio. Van a su sitio; la de 9 s de
+    antes, sin nada en común, no se va a otro por una ventana suelta."""
+    if not hasattr(sd, "fuera_de"):
+        return ["una escena corta de un archivo dañado no se mide sola"]
+    AR, azar = sd.AR, np.random.default_rng(11)
+    y = golpes_sueltos(sd, np, azar, 400, 1500)[0]
+    otro = golpes_sueltos(sd, np, azar, 60, 220)[0]
+    de = lambda a, b: y[int(a * AR):int(b * AR)]
+    nada = otro[:9 * AR].copy()
+    nada[int(6.8 * AR):int(8.2 * AR)] = 4 * de(309.6, 311.0)     # (un ruido que se parece a otro, a 2,8 s: una sola ventana)
+    x = np.concatenate([de(0, 100), nada, otro[9 * AR:12 * AR], de(230.8, 242.3), de(150, 250), de(350.8, 361.8),
+                        otro[12 * AR:42 * AR]])
+    inicios = [0.0, 100.0, 109.0, 123.5, 223.5]
+    L = [0.0, 200.0, 118.0, 26.5, 126.5]        # donde los pone la imagen
+    cortes = [dict(c=c, reordenado=True) for c in inicios[1:]]
+    niveles = lambda: 20 * np.log10(np.sqrt((x[:len(x) // 80 * 80].reshape(-1, 80) ** 2).mean(1)) + 1e-6)
+    nL, nc, partes = sd.recolocar_roto(x, y, L, cortes, len(x) / AR, niveles, lambda *a: None, saltar=[(234.5, 264.5)])
+    if len(nL) != 5:
+        return [f"{len(nL)} tramos, no 5"]
+    fallos = [f"la escena de {cual} va a {nL[i] - L[i]:+.2f} s, no a +0,80" for cual, i in (("1:49", 2), ("3:43", 4))
+              if abs(nL[i] - L[i] - 0.8) > 0.04]
+    if abs(nL[1] - L[1]) > 1:
+        fallos.append(f"la que no tiene nada en común se mueve {nL[1] - L[1]:+.2f} s")
+    return fallos + [f"el tramo {i} se mueve {nL[i] - L[i]:+.2f} s" for i in (0, 3) if abs(nL[i] - L[i]) > 0.04]
+
+
+def repaso_una_pista(sd, np):
+    """Dos audios de una sola pista, montados de verdad: el doblaje lleva 50 s (1:40-2:30) 0,4 s tarde, y ahí su onda no se
+    parece a la del original (los mismos golpes, con otro ruido): la medida no lo ve y el repaso lo lleva a su sitio."""
+    AR, azar = sd.AR, np.random.default_rng(14)
+    es, en = (azar.normal(0, 0.002, 260 * AR).astype(np.float32) for _ in range(2))
+    for t in azar.uniform(0, 259, 900):
+        n, fuerza = int(azar.uniform(0.03, 0.2) * AR), azar.uniform(0.05, 0.4)
+        ruido = lambda: (azar.normal(0, fuerza, n) * np.exp(-np.arange(n) / (n / 3))).astype(np.float32)
+        g, otro = ruido(), 100 <= t < 150
+        for x, t0, que in ((en, t, g), (es, t + 0.4 * otro, ruido() if otro else g)):
+            a = int(t0 * AR)
+            x[a:a + n] += que[:len(x) - a]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        rutas = [os.path.join(d, n) for n in ("es.wav", "en.wav", "fin.mka")]
+        for r, x in zip(rutas, (es, en)):
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(AR), "-ac", "1", "-i", "-", "-ar",
+                            "48000", "-ac", "2", r], input=(x * 0.5).tobytes(), check=True)
+        dicho = io.StringIO()
+        with contextlib.redirect_stdout(dicho):
+            sd.sincronizar(*rutas)
+    lineas = dicho.getvalue().splitlines()
+    mapa = next((json.loads(x[6:]) for x in lineas if x.startswith("Mapa: ")), None)
+    if mapa is None:
+        return ["no monta nada: " + " | ".join(lineas[-3:])]
+    va = lambda t: next(L for L, b in zip(mapa["L"], mapa["fines"]) if t < b)
+    return [f"{sd.mmss(t)} va a {va(t):+.2f} s, no a {d:+.2f}" for t, d in ((50, 0.0), (125, -0.4), (200, 0.0))
+            if abs(va(t) - d) > 0.05]
+
+
+def velocidad_por_el_sonido(sd, np):
+    """El sonido del doblaje se va apartando de su imagen 0,28 ms por segundo, en línea recta: se mide. Con 0,05, o a saltos
+    que no llevan a ningún lado, no."""
+    if not hasattr(sd, "deriva_del_sonido"):
+        return ["no mira si el sonido va a otra velocidad que la imagen"]
+    azar = np.random.default_rng(12)
+    y, sonido = golpes_sueltos(sd, np, azar, 700, 2500)
+    gy, segs, L = sd.golpes_bandas(y), [[0.0, 250.0], [250.0, 690.0]], [0.0, 3.0]
+    # en el original, t de un tramo cae en t + L + m * t (más el salto)
+    saltos = (0.0, 0.07, -0.05, 0.06, -0.07, 0.03, -0.04)
+
+    def medido(m, salto=lambda t: 0.0):
+        def donde(t):
+            d = t / (1 + m) if t < 250 else ((t - 3) / (1 + m) if t > 253.2 else None)
+            return None if d is None else d - salto(d)
+        return sd.deriva_del_sonido(sd.golpes_bandas(sonido(donde, 696)), gy, segs, L, 0.0)
+    fallos = []
+    if abs((m := medido(2.8e-4)) - 2.8e-4) > 3e-5:
+        fallos.append(f"con 280 ppm mide {m * 1e6:+.0f}")
+    for cual, m in (("50 ppm", medido(5e-5)), ("saltos", medido(0.0, lambda t: saltos[int(t // 60) % 7]))):
+        if m:
+            fallos.append(f"con {cual} corrige {m * 1e6:+.0f} ppm")
+    return fallos
+
+
+def creditos_a_medias(sd, np):
+    """Un doblaje ralentizado (0,9615) que acaba con 17 s de los créditos a la velocidad del original, porque el archivo se
+    corta ahí: se encuentran; los mismos 17 s en mitad del episodio, no."""
+    if not hasattr(sd, "SIN_RALENTIZAR_EXTREMO"):
+        return ["unos créditos a medias no se encuentran"]
+    v, azar = 25 / 26, np.random.default_rng(13)
+    y, sonido = golpes_sueltos(sd, np, azar, 300, 1100)
+    escalon = lambda t, t0: t + 0.1 * np.floor((t - t0) * (1 / v - 1) / 0.1)
+    fallos = []
+    for cual, t1, dur_o in (("al final", 283.0, 300), ("en medio", 140.0, 157)):
+        despues = escalon(t1, 0) + 17.0
+        donde = lambda t: (escalon(t, 0) if t < t1 else escalon(t1, 0) + t - t1 if t < dur_o else
+                           escalon(t, dur_o) - dur_o + despues)
+        dur = float(escalon(t1, 0) + 17) if cual == "al final" else float(donde(299.0))
+        x = sonido(donde, dur)
+        cortes = [100.0, float(escalon(t1, 0)), 200.0] if cual == "al final" else [100.0, float(escalon(t1, 0)), despues, 220.0]
+        cortes = sorted(c for c in cortes if c < dur - 1)
+        inicios, fines = [0.0, *cortes], [*cortes, dur]
+        t_o = np.linspace(0, 299, 3000)
+        t_d = np.array([donde(t) for t in t_o])
+        L = [float(np.median((t_o / v - t_d)[(t_d >= a) & (t_d < b)])) for a, b in zip(inicios, fines)]
+        db = 20 * np.log10(np.sqrt((x[:len(x) // 80 * 80].reshape(-1, 80) ** 2).mean(1)) + 1e-6)
+        tramos = sd.tramos_sin_ralentizar(x, y, L, inicios, fines, v, db)
+        if cual == "en medio":
+            if tramos:
+                fallos.append(f"en medio del episodio, encuentra {tramos}")
+        elif len(tramos) != 1 or abs(tramos[0][0] - escalon(t1, 0)) > 3 or abs(tramos[0][1] - dur) > 0.1 \
+                or abs(tramos[0][2] - (t1 - escalon(t1, 0))) > 0.05:
+            fallos.append(f"los créditos ({escalon(t1, 0):.1f}-{dur:.1f} s) salen {tramos}")
+    return fallos
+
+
+def repaso_sin_creditos(sd, np):
+    """Los créditos que se ponen enteros después (30 s al final, aquí 0,6 s tarde) no los mira el repaso del castellano
+    montado: callados no dice ni mueve nada; si los ve, los da por descolocados (y arrastraba la escena de antes)."""
+    if not hasattr(sd, "callar"):
+        return ["los repasos miran los créditos que se ponen enteros después"]
+    AR = sd.AR
+    y = golpes_sueltos(sd, np, np.random.default_rng(15), 240, 900)[0]
+    x = y.copy()
+    x[200 * AR:230 * AR] = y[int(199.4 * AR):int(229.4 * AR)]
+    db = 20 * np.log10(np.sqrt((x[:len(x) // 80 * 80].reshape(-1, 80) ** 2).mean(1)) + 1e-6)
+    fallos = []
+    for cual, senal, ve in (("vistos", x, True), ("callados", sd.callar(x, [(200.0, 231.0)]), False)):
+        L, _, lineas = sd.repasar_trechos(senal, y, [0.0], [], 240.0, 240.0, db)
+        if bool(lineas) != ve or (not ve and L != [0.0]):
+            fallos.append(f"con los créditos {cual}: {lineas or 'no dice nada'}; los tramos, a {[round(v, 2) for v in L]}")
+    if sd.callar(x, []) is not x or not x[201 * AR:229 * AR].any():
+        fallos.append("callar toca el doblaje")
+    return fallos
+
+
+def entero_repasado(sd, np):
+    """Un doblaje entero al que un trozo de 50 s en mitad del episodio le va 0,4 s tarde: vuelve a su sitio solo ese trozo,
+    lo de alrededor no se mueve; con 0,1 s, o si es de los que no se miran, nada."""
+    if "entero" not in getattr(sd, "recolocar_roto", entero_repasado).__code__.co_varnames:
+        return ["no repasa un doblaje entero con todo el sonido en común"]
+    AR, azar = sd.AR, np.random.default_rng(8)
+    y = azar.normal(0, 0.002, 400 * AR).astype(np.float32)
+    for t0 in azar.uniform(0, 399, 1200):
+        n = int(azar.uniform(0.03, 0.2) * AR)
+        a = int(t0 * AR)
+        golpe = azar.normal(0, azar.uniform(0.05, 0.4), n) * np.exp(-np.arange(n) / (n / 3))
+        y[a:a + n] += golpe[:len(y) - a].astype(np.float32)
+    niveles = lambda s: lambda: 20 * np.log10(np.sqrt((s[:len(s) // 80 * 80].reshape(-1, 80) ** 2).mean(1)) + 1e-6)
+
+    def caso(tarde, **mas):
+        d = int(tarde * AR)
+        x = y.copy()
+        x[180 * AR:230 * AR] = y[180 * AR - d:230 * AR - d]
+        return sd.recolocar_roto(x, y, [0.0], [], len(x) / AR, niveles(x), lambda *a: None, entero=True, **mas)
+    fallos = []
+    L, cortes, _ = caso(0.4)
+    if len(L) != 3 or any(abs(a - b) > 0.04 for a, b in zip(L, (0.0, -0.4, 0.0))):
+        fallos.append("tramos a " + ", ".join(f"{v:.2f}" for v in L) + " s, no 0,00, -0,40 y 0,00")
+    elif any(abs(c["c"] - t) > 6 for c, t in zip(cortes, (180, 230))):
+        fallos.append("cortes en " + ", ".join(f"{c['c']:.1f}" for c in cortes) + " s, no hacia 180 y 230")
+    # 30 s sin nada en común y, en medio, un ruido de 3 s que suena 2,2 s antes: lo dicen cuatro ventanas, pero es el
+    # mismo ruido en las cuatro (Sherlock 1x15, 5:42)
+    suelto = y.copy()
+    suelto[180 * AR:210 * AR] = y[300 * AR:330 * AR] * 0.5
+    suelto[193 * AR:196 * AR] = 3 * y[int(195.2 * AR):int(195.2 * AR) + 3 * AR]
+    r_suelto = sd.recolocar_roto(suelto, y, [0.0], [], len(y) / AR, niveles(suelto), lambda *a: None, entero=True)
+    for como, r in (("0,1 s", caso(0.1)), ("lo que no se mira", caso(0.4, saltar=[(170, 240)])), ("un ruido", r_suelto)):
+        if any(abs(v) > 1e-6 for v in r[0]):
+            fallos.append(f"{como}: lo mueve ({r[0]})")
+    # y un trozo de 21 s entre dos cortes, puesto 0,2 s antes sin motivo: a su sitio, y sin los cortes, que ya no mueven nada
+    L, cortes, _ = sd.recolocar_roto(y, y, [0.0, -0.2, 0.0], [dict(c=200.0), dict(c=221.0)], len(y) / AR, niveles(y),
+                                     lambda *a: None, entero=True)
+    if len(L) != 1 or abs(L[0]) > 0.03 or cortes:
+        fallos.append(f"el trozo de 21 s: tramos a {L} s y {len(cortes)} cortes, no uno a 0")
+    # lo mismo con otros sonidos encima (las ventanas destacan menos): basta, porque así va como los de al lado; si no
+    # queda como ellos, hace falta que destaquen más
+    encima = y.copy()
+    encima[195 * AR:226 * AR] = 0.06 * y[195 * AR:226 * AR] + 1.5 * y[295 * AR:326 * AR]
+    for despues, tramos in ((0.0, 1), (0.6, 3)):
+        L, cortes, _ = sd.recolocar_roto(encima, y, [0.0, -0.2, despues], [dict(c=200.0), dict(c=221.0)], 226.0,
+                                         niveles(encima), lambda *a: None, entero=True)
+        if len(L) != tramos:
+            fallos.append(f"el trozo de 21 s con sonidos encima y el de después a {despues} s: {len(L)} tramos, no {tramos}")
+    return fallos
+
+
+def sintonia_entera(sd, np):
+    """Un doblaje ralentizado (0,9615) con la cabecera a la velocidad del original: se encuentra y va entera en su sitio;
+    un trecho de 18 s que por casualidad no se ralentiza, o un doblaje sin cabecera así, no se tocan."""
+    if not hasattr(sd, "tramos_sin_ralentizar"):
+        return ["no encuentra la cabecera a la velocidad del original"]
+    AR, v, azar = sd.AR, 25 / 26, np.random.default_rng(7)
+    golpes = []
+    for t in np.sort(azar.uniform(0, 299, 1100)):
+        n = int(azar.uniform(0.03, 0.2) * AR)
+        golpes.append((t, (azar.normal(0, azar.uniform(0.05, 0.4), n) * np.exp(-np.arange(n) / (n / 3))).astype(np.float32)))
+
+    def sonido(donde, dur):
+        x = azar.normal(0, 0.002, int(dur * AR)).astype(np.float32)
+        for t, g in golpes:
+            a = int(donde(t) * AR)
+            if 0 <= a < len(x):
+                x[a:a + len(g)] += g[:len(x) - a]
+        return x
+    y = sonido(lambda t: t, 300)
+    # la cabecera (original 0-60) en el doblaje desde 1 s, sin ralentizar; el resto, ralentizado en escalones de 0,1 s
+    escalon = lambda t, t0: t + 0.1 * np.floor((t - t0) * (1 / v - 1) / 0.1)
+    con = lambda t: t + 1 if t < 60 else escalon(t, 60) + 3
+    sin = lambda t: escalon(t, 0) + 1 if t < 140 else (escalon(140, 0) + t - 139 if t < 158 else
+                                                       escalon(t, 158) + escalon(140, 0) - 139)
+    fallos = []
+    for cual, donde, cortes in (("con cabecera", con, (20.0, 40.0, 62.0)), ("sin ella", sin, (100.0, 141.0, 160.0, 220.0))):
+        dur = float(donde(299.0))
+        x = sonido(donde, dur)
+        inicios, fines = [0.0, *cortes], [*cortes, dur]
+        t_o = np.linspace(0, 299, 3000)
+        t_d = np.array([donde(t) for t in t_o])
+        L = [float(np.median((t_o / v - t_d)[(t_d >= a) & (t_d < b)])) for a, b in zip(inicios, fines)]
+        db = 20 * np.log10(np.sqrt((x[:len(x) // 80 * 80].reshape(-1, 80) ** 2).mean(1)) + 1e-6)
+        tramos = sd.tramos_sin_ralentizar(x, y, L, inicios, fines, v, db)
+        if cual == "sin ella":
+            if tramos:
+                fallos.append(f"sin cabecera así, encuentra {tramos}")
+            continue
+        if len(tramos) != 1 or tramos[0][0] > 1 or abs(tramos[0][1] - 62) > 3 or abs(tramos[0][2] + 1) > 0.05:
+            fallos.append(f"la cabecera (0-62 s, -1,00) sale {tramos}")
+            continue
+        out = np.zeros((int(310 * AR), 1), np.float32)
+        x[30 * AR:30 * AR + 400] = 5.0
+        (a, b), = sd.poner_sin_ralentizar(out, AR, x.reshape(-1, 1), tramos, v, pre=AR)
+        marca = int(np.abs(out[:, 0]).argmax()) / AR - 1
+        if abs(marca - 29 / v) > 0.06 or abs((b - a) / AR - (tramos[0][1] - tramos[0][0]) / v) > 0.1:
+            fallos.append(f"la marca cae en {marca:.2f} s, no en {29 / v:.2f}")
+    if sd.descontar([(1.0, 0, 100, 0.0), (2.0, 300, 500, 0.0)], [(50, 400)], 10) != [(1.0, 0, 50, 0.0), (2.0, 400, 500, 0.0)]:
+        fallos.append("los rellenos no descuentan lo que va encima")
+    tapado = lambda a: sd.aviso_tapado(a, [(0.0, 62.0, -1.0)], [(0.0, 63.4)])
+    if not tapado("[revisar] 0:10.00-0:20.00 del doblaje: colocado solo con la imagen") or tapado(
+            "0:50.00-1:20.00 del doblaje: rodeo") or not tapado("tramo 2 (0:20.00-0:40.00): desfase residual -51 ms"):
+        fallos.append("los avisos de lo que va entero no se distinguen")
+    return fallos
+
+
+def doblaje_mudo(sd, np):
+    """Un trozo del doblaje sin sonido mientras el original suena va con el original; si también calla el original, si es
+    corto o si son muchos, no. Y el tope de audio original no salta con un doblaje al que le falta la mitad."""
+    if not hasattr(sd, "trozos_mudos"):
+        return ["no ve los trozos mudos del doblaje"]
+    db, db_o = np.full(60000, -25.0, np.float32), np.full(60000, -28.0, np.float32)
+    db[2100:3100] = -79             # (10 s; el original, 2 s después, suena)
+    db[10000:10150] = -79           # corto
+    db[20000:20800] = -79           # el original también calla
+    db_o[20150:21050] = -70
+    db[59000:] = -79                # el final
+    mudos, muchos = sd.trozos_mudos(db, db_o, [2.0], [0.0], [600.0])
+    fallos = [] if mudos == [(21.0, 31.0)] and not muchos else [f"da {mudos}, {muchos}; no 21-31 s"]
+    for i in range(8):
+        db[30000 + i * 1000:30400 + i * 1000] = -79
+    if not sd.trozos_mudos(db, db_o, [2.0], [0.0], [600.0])[1]:
+        fallos.append("con 9 trozos mudos no dice que son muchos")
+    casos = [((663, 1335, 683, 0.91), False), ((690, 1335, 683, 0.91), False), ((690, 1335, 683, 0.2), True),
+             ((5000, 7000, 7000, 0.6), True), ((300, 1335, 1100, 0.1), False)]
+    return fallos + [f"tope de audio original {c}: {not r}" for c, r in casos if sd.casi_todo_original(*c) != r]
+
+
 def pruebas_sueltas(carpeta=CARPETA):
     """Comprobaciones de funciones sueltas del motor, sin fabricar nada: [(nombre, qué, fallos)]; fallos None: no se ha
     probado (necesita un vídeo de la carpeta de pruebas y no hay carpeta)."""
@@ -1494,6 +1907,30 @@ def pruebas_sueltas(carpeta=CARPETA):
     ]
     fallos = [f"«{a}» -> «{sd.aviso_claro(a, mapa)}»" for a, b in esperados if not sd.aviso_claro(a, mapa).startswith(b)]
     out.append(("avisos_claros", "los avisos en palabras sencillas, con los minutos del vídeo final", fallos))
+    out.append(("velocidad_cercana", "un doblaje a una velocidad que no es de fps (0,9615): los cambios de plano la "
+                "encuentran; con otro episodio no se inventa ninguna", velocidad_cercana_cortes(sd, np)))
+    out.append(("velocidad_barrida", "un doblaje a 0,9615 con pequeños saltos: su velocidad es la de dentro de cada trozo, "
+                "no la que reparte los saltos", velocidad_barrida_saltos(sd, np)))
+    out.append(("subtitulo_a_la_voz", "un subtítulo medio segundo antes que la voz, o a escalones: cada tramo va a su voz",
+                subtitulo_a_la_voz(sd, np)))
+    out.append(("roto_recolocado", "un archivo dañado (le faltan trozos de audio): cada trozo vuelve a su sitio",
+                roto_recolocado(sd, np)))
+    out.append(("roto_escena_corta", "en un archivo dañado, una escena de 11 s en otro orden se mide sola y va a su sitio",
+                roto_escena_corta(sd, np)))
+    out.append(("repaso_sin_creditos", "los créditos que se ponen enteros después no los miran los repasos",
+                repaso_sin_creditos(sd, np)))
+    out.append(("repaso_una_pista", "dos audios de una pista, con 50 s del doblaje 0,4 s tarde donde la onda no se parece: "
+                "los corrige el repaso", repaso_una_pista(sd, np)))
+    out.append(("velocidad_por_el_sonido", "el sonido se va apartando de su imagen en línea recta: la velocidad, la del "
+                "sonido", velocidad_por_el_sonido(sd, np)))
+    out.append(("creditos_a_medias", "los últimos 17 s, unos créditos a la velocidad del original cortados: se encuentran",
+                creditos_a_medias(sd, np)))
+    out.append(("entero_repasado", "un doblaje entero con un trozo que va 0,4 s tarde: vuelve a su sitio solo ese trozo",
+                entero_repasado(sd, np)))
+    out.append(("sintonia_entera", "la cabecera que el doblaje trae a la velocidad del original va entera, sin cortes; "
+                "un trecho corto que lo parece, no", sintonia_entera(sd, np)))
+    out.append(("doblaje_mudo", "un trozo del doblaje sin sonido va con el original, y a un doblaje al que le falta la mitad "
+                "no le salta el tope de audio original", doblaje_mudo(sd, np)))
     c = sd.ncc_curve(np.ones(100, np.float32), np.ones(50, np.float32))
     out.append(("ncc_corto", "buscar un trozo más largo que la señal no revienta",
                 [] if c is None else ["no devuelve None"]))

@@ -48,7 +48,7 @@ class _ModuloScipy:
 
 signal, ndimage, linalg, sfft = (_ModuloScipy(f"scipy.{m}") for m in ("signal", "ndimage", "linalg", "fft"))
 
-VERSION = '1.4.40'
+VERSION = '1.4.41'
 NL = 32768              # espectro para buscar los tonos fijos: 1,35 Hz por banda
 P_AR = 40               # orden del modelo AR de los chasquidos
 BLOQUE_S = 600          # se limpia por trozos de unos 10 min: la memoria no depende de la duración

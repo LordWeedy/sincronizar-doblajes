@@ -192,6 +192,10 @@ se parece, con los cambios de plano.
 - Cualquier otra velocidad entre -10 % y +10 % (una captura de VHS lenta, una cinta, un audio
   de 44,1 kHz tomado por 48 kHz, que va un 8,8 % más rápido): se busca y se mide exacta.
 - Diferencias pequeñas (el reloj de una grabación): se miden a lo largo del episodio.
+- La cabecera o los créditos a la velocidad del original dentro de un doblaje que va a otra (se
+  montaron sobre la sintonía sin tocar): desde la 1.4.41 se reconocen y se ponen enteros en su
+  sitio. Antes se cortaban cada pocos segundos, en mitad de la música. El informe dice "Sin
+  ralentizar".
 - Vídeos cortos (una intro, un fragmento de un minuto): la velocidad se mide igual. Antes solo se
   miraban los minutos 1, 3, 5, 7 y 10, y en un clip de un minuto con otra velocidad salía
   "apenas hay coincidencias".
@@ -346,6 +350,11 @@ cuándo se habla en el doblaje y en el original, y averigua para cuál está hec
 - Hecho para el doblaje o para el original: se lleva al resultado exacto, sin tocarlo. Desde la
   1.4.26, si aun así una parte (unos minutos seguidos) va desplazada más de 0,3 s de la voz, esa
   parte se corrige y se avisa (antes, con que la mayoría encajara, no se tocaba nada).
+  Desde la 1.4.41, además, se lleva a la voz: muchos subtítulos de web salen todos medio segundo
+  antes de que se hable, o cambian unas décimas en cada pausa de publicidad. Con lo que se habla de
+  verdad en el resultado (en castellano y en el original) se corrige cada tramo que vaya 0,15 s o
+  más fuera de su sitio. El informe lo dice: "respecto a las voces, 0:03-21:34 iba 0,45 s
+  adelantado: se corrige". Si no va claramente con las voces, no se toca.
 - Hecho para otra versión (otra velocidad, otro desfase, otro montaje con trozos de más o de
   menos): se convierte y queda un aviso para que lo compruebes. Con un subtítulo fabricado a partir
   de otro bien hecho, el error es de 10-15 ms; con subtítulos reales queda en una o dos décimas, lo
@@ -582,6 +591,17 @@ Desde la 1.4.40:
 - Cuando la versión original que trae el doblaje tiene un corte y el castellano cambia de sitio en otro punto,
   cada cosa va en el suyo (antes, las dos en el corte de la original).
 - Si tras todo eso queda un sonido de unos segundos claramente fuera de su sitio, el informe lo avisa.
+Desde la 1.4.41:
+- Al final se repasa todo el doblaje con todo el sonido en común, por bandas: un trozo que se aparta
+  poco a poco de su imagen (0,15 s o más) se lleva a su sitio, con sus cortes en silencio. El informe
+  dice "Repaso con todo el sonido en común".
+- En algunos archivos el sonido del doblaje se va separando poco a poco, en línea recta, de su propia
+  imagen (un cuarto de segundo en 15 minutos). Como lo que se coloca es el sonido, la velocidad se
+  afina con él: "El sonido del doblaje se va apartando de su imagen".
+- Un archivo dañado (una descarga incompleta: su audio dura menos que su imagen) se recoloca trozo a
+  trozo por su sonido: "Archivo dañado". Lo que falta va con el audio original, aunque sea más de la
+  mitad del episodio, siempre que lo que trae encaje.
+- Si el doblaje se queda sin sonido 3 s o más mientras el original suena, ahí va el original.
 El aviso de que el castellano no iba a la par dice ahora lo que es: que el castellano y la versión
 original que trae el archivo no van a la par entre ellos (no que el castellano vaya mal con su
 imagen, que puede ir bien).
